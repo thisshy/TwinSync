@@ -1,0 +1,138 @@
+import json
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import core as c
+from worker import OPS, VERSION
+
+
+class Local(c.Stream):
+    def __getattr__(self, name):
+        return OPS[name]
+
+
+def worker_command(folder, frozen):
+    import base64
+
+    def quote(p):
+        return "'" + p.as_posix().replace("'", "''") + "'"
+
+    if frozen:
+        script = "& " + quote(folder / "app" / "TwinSyncWorker.exe")
+    else:
+        script = (
+            "& "
+            + quote(folder / ".venv" / "Scripts" / "python.exe")
+            + " -u "
+            + quote(folder / "src" / "worker.py")
+        )
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded
+
+
+class Remote:
+    def __init__(self):
+        host = c.CONFIG["peer"]
+        location = c.CONFIG.get("remote_dir") or c.HOME
+        cmd = worker_command(Path(location), getattr(sys, "frozen", False))
+        ssh = [
+            "ssh.exe",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "ServerAliveInterval=12",
+            "-o",
+            "ServerAliveCountMax=3",
+            host,
+            cmd,
+        ]
+        self.p = subprocess.Popen(
+            ssh,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=c.FLAGS,
+        )
+        self.error = []
+
+        def collect():
+            for s in self.p.stderr:
+                self.error.append(s.decode("utf-8", "replace")[:400])
+
+        threading.Thread(target=collect, daemon=True).start()
+        try:
+            hi = self.hello()
+            if (
+                hi["side"] != c.OTHER
+                or hi["version"] != VERSION
+                or hi["repos"] != c.REPOS
+                or hi.get("ignore", []) != c.CONFIG.get("ignore", [])
+                or hi.get("allow_private_keys", False) != c.CONFIG.get("allow_private_keys", False)
+            ):
+                raise RuntimeError("两端版本或配置不匹配")
+        except Exception:
+            self.stop()
+            raise
+
+    def call(self, name, *args):
+        chunk = b""
+        if name == "write":
+            chunk = args[0]
+            args = []
+        self.p.stdin.write(
+            json.dumps([name, args, len(chunk)], ensure_ascii=False, separators=(",", ":")).encode()
+            + b"\n"
+        )
+        if chunk:
+            self.p.stdin.write(chunk)
+        self.p.stdin.flush()
+        line = self.p.stdout.readline()
+        if not line:
+            raise ConnectionError("连接中断 " + "".join(self.error)[-400:])
+        val, size = json.loads(line)
+        if isinstance(val, dict) and "error" in val and len(val) == 1:
+            raise RuntimeError(val["error"])
+        if name == "read":
+            return self.p.stdout.read(size)
+        return val
+
+    def __getattr__(self, name):
+        return lambda *args: self.call(name, *args)
+
+    def stop(self):
+        try:
+            self.p.stdin.close()
+            self.p.wait(4)
+        except Exception:
+            self.p.kill()
+        finally:
+            self.p.stdout.close()
+            self.p.stderr.close()
+
+
+def copy(a, b, key, info, old=None, to_key=None, strict_time=False):
+    try:
+        a.start(key, info, None, False, strict_time)
+        b.start(key if to_key is None else to_key, info, old, True, strict_time)
+        remaining = info[1]
+        while remaining:
+            chunk = a.read()
+            if not chunk:
+                raise ValueError("文件传输不完整")
+            b.write(chunk)
+            remaining -= len(chunk)
+        if strict_time:
+            a.check_source()
+        b.finish()
+    finally:
+        try:
+            a.close()
+        finally:
+            b.close()

@@ -1,0 +1,8 @@
+{
+  "side": "desktop",
+  "peer": "laptop-peer",
+  "remote_dir": "",
+  "repos": {},
+  "ignore": [],
+  "clone_protocol": "ssh"
+}

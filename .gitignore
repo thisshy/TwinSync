@@ -1,0 +1,32 @@
+# Local pairing and sync data
+config.json
+config.local.*
+state/
+backups/
+*.sqlite*
+*.bundle
+*.log
+*.twinsync-part
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+
+# Python and packaging
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+app/
+build/
+dist/
+*.spec
+*.exe
+*.zip
+*.ico
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
