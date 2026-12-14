@@ -186,6 +186,15 @@ class InteractionTests(unittest.TestCase):
         w.check_conflicts(False)
         self.assertEqual(w.choices(), {})
 
+    def test_close_codex_dialog(self):
+        dialog = CodexDialog(self.win)
+        self.addCleanup(dialog.close)
+        dialog.setAttribute(Qt.WA_DontShowOnScreen)
+        dialog.show()
+        self.assertTrue(dialog.isVisible())
+        dialog.close_button.click()
+        self.assertFalse(dialog.isVisible())
+
     def test_review_intro_and_cancel(self):
         with patch("cx_dialog.QTimer.singleShot") as timer:
             dialog = CodexDialog(self.win, True)

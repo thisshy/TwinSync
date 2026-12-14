@@ -18,9 +18,6 @@ import cx_chats as ch
 import cx_store as cs
 from cx_chats import ensure
 
-ACTIVE = "codex-backups"
-EXPIRED = "codex-expired"
-DAYS = "codex-retention.json"
 INDEX = "restore.json"
 DATABASES = (ch.STATE, ch.HISTORY, ch.UI)
 
@@ -29,16 +26,6 @@ def atomic_json(file, data):
     with tempfile.NamedTemporaryFile("w", dir=file.parent, delete=False, encoding="utf8") as f:
         json.dump(data, f, ensure_ascii=False)
     os.replace(f.name, file)
-
-
-def days(state):
-    try:
-        value = json.loads(c.path(state, DAYS).read_text(encoding="utf8"))["days"]
-        if type(value) is int and 0 <= value <= 3650:
-            return value
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
-    return 0
 
 
 @contextmanager
@@ -69,20 +56,6 @@ def tree(folder):
                 yield p
 
 
-def compress(p):
-    # NTFS transparent file compression keeps an ordinary, restorable directory.
-    if p.stat().st_file_attributes & stat.FILE_ATTRIBUTE_COMPRESSED:
-        return
-    with p.open("r+b") as f:
-        handle = ctypes.c_void_p(msvcrt.get_osfhandle(f.fileno()))
-        mode = ctypes.c_ushort(1)
-        out = ctypes.c_ulong()
-        if not ctypes.windll.kernel32.DeviceIoControl(
-            handle, 0x9C040, ctypes.byref(mode), 2, None, 0, ctypes.byref(out), None
-        ):
-            raise ctypes.WinError()
-
-
 def disk_size(p):
     n = p.stat().st_size
     if not p.stat().st_file_attributes & stat.FILE_ATTRIBUTE_COMPRESSED:
@@ -92,38 +65,10 @@ def disk_size(p):
     return high.value * 2**32 + low if low != 0xFFFFFFFF else n
 
 
-def expire(state):
-    """Caller holds the local sync lock. Never delete a snapshot."""
-    keep = days(state)
-    root = c.path(state, ACTIVE)
-    if not keep or not root.exists():
-        return []
-    warnings = []
-    cutoff = time.time_ns() - keep * 86400 * 10**9
-    for folder in root.iterdir():
-        stamp = c.backup_created_ns(folder.name)
-        if not stamp or stamp >= cutoff:
-            continue
-        try:
-            src = c.path(root, folder.name)
-            if not src.is_dir():
-                continue
-            entries = [p.relative_to(src) for p in tree(src)]
-            target = c.path(state, EXPIRED + "/" + folder.name)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            src.rename(target)
-            try:
-                for rel in entries:
-                    compress(c.path(target, rel.as_posix()))
-            except OSError:
-                warnings.append("过期备份已保留，部分文件无法压缩。")
-        except (OSError, ValueError) as exc:
-            warnings.append("跳过过期处理 · " + str(exc))
-    return warnings
-
-
 def locate(state, kind, name):
-    ensure(kind in (ACTIVE, EXPIRED) and c.backup_created_ns(name), "备份名称无效")
+    created = c.backup_created_ns(name)
+    ensure(kind in c.CODEX_BACKUP_DIRS and created, "备份名称无效")
+    ensure(created >= time.time_ns() - c.CODEX_BACKUP_DAYS * 86400 * 10**9, "备份已过期，请刷新")
     folder = c.path(state, kind + "/" + name)
     ensure(folder.is_dir(), "备份已移动，请刷新")
     return folder
@@ -171,14 +116,11 @@ def summary(data):
     return "  ·  ".join(parts) or "没有可恢复的原件"
 
 
-def inventory(state, keep=None):
+def inventory(state):
     with guard(state):
-        if keep is not None:
-            ensure(type(keep) is int and 0 <= keep <= 3650, "保留天数无效")
-            atomic_json(c.path(state, DAYS), {"days": keep})
-        issues = expire(state)
+        issues = c.prune_codex_backups(state)
         batches = []
-        for kind in (ACTIVE, EXPIRED):
+        for kind in c.CODEX_BACKUP_DIRS:
             base = c.path(state, kind)
             if not base.exists():
                 continue
@@ -204,7 +146,8 @@ def inventory(state, keep=None):
                     )
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     issues.append(f.name + " · " + str(exc))
-        return batches, days(state), issues
+        batches.sort(key=lambda row: row[1], reverse=True)
+        return batches, issues
 
 
 def initialize(root, undo=False):

@@ -1,5 +1,7 @@
 """Only isolated Codex fixtures, no peer connections or real account files."""
 
+import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -38,7 +40,7 @@ class BackupTests(unittest.TestCase):
             self.b.cx_clear()
 
     def preview(self, folder=None):
-        return b.prepare(self.b, b.ACTIVE, folder or self.b.backup.name)
+        return b.prepare(self.b, c.CODEX_BACKUP_DIR, folder or self.b.backup.name)
 
     def prefs(self):
         files = {}
@@ -162,18 +164,24 @@ class BackupTests(unittest.TestCase):
         self.prefs()
         old = self.b.backup.with_name("20240101-000000")
         self.b.backup.rename(old)
-        data, keep, warnings = b.inventory(self.state)
-        self.assertEqual((data[0][0], keep), (b.ACTIVE, 0))
+        old_setting = self.state / "codex-retention.json"
+        old_setting.write_text('{"days": 6}', encoding="utf8")
+        boundary = c.backup_created_ns(old.name) + 14 * 86400 * 10**9
+        with patch.object(b.time, "time_ns", return_value=boundary):
+            data, warnings = b.inventory(self.state)
+        self.assertEqual(data[0][0], c.CODEX_BACKUP_DIR)
         self.assertGreater(data[0][2], 0)
-        data, keep, warnings = b.inventory(self.state, 5)
-        self.assertEqual((data[0][0], keep), (b.EXPIRED, 5))
+        old_setting.write_text('{"days": 0}', encoding="utf8")
+        with patch.object(b.time, "time_ns", return_value=boundary + 1):
+            data, warnings = b.inventory(self.state)
+        self.assertFalse(data)
+        self.assertFalse(warnings)
         self.assertFalse(old.exists())
-        plan = b.prepare(self.b, b.EXPIRED, old.name)
-        b.restore(self.b, plan)
-        self.assertEqual((self.home / "AGENTS.md").read_text(), "dst")
+        self.assertFalse((self.state / "codex-expired").exists())
+        self.assertEqual((self.home / "AGENTS.md").read_text(), "src")
 
     def test_ui(self):
-        from PySide6.QtWidgets import QApplication
+        from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QSpinBox
 
         from cx_backup_ui import CodexBackups
 
@@ -186,19 +194,76 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(win.table.rowCount(), 1)
         win.table.selectRow(0)
         self.assertTrue(win.go.isEnabled())
-        self.assertEqual(win.days.value(), 0)
+        self.assertIn("保留 14 天（两周）", [w.text() for w in win.findChildren(QLabel)])
+        self.assertFalse(win.findChildren(QSpinBox))
+        self.assertFalse(win.findChildren(QComboBox))
+        self.assertTrue(any("永久删除" in w.text() for w in win.findChildren(QLabel)))
+        self.assertNotIn("保存", [w.text() for w in win.findChildren(QPushButton)])
 
-    def test_retention_failure_preserves_snapshot(self):
+    def test_cleanup_retries_busy_batch(self):
         self.prefs()
         old = self.b.backup.with_name("20240101-000000")
         self.b.backup.rename(old)
-        with patch.object(b, "compress", side_effect=OSError("not supported")):
-            data, keep, warnings = b.inventory(self.state, 1)
-        self.assertTrue(warnings)
-        self.assertEqual(data[0][0], b.EXPIRED)
-        self.assertTrue(b.preview(self.b, b.EXPIRED, old.name)["files"])
-        with self.assertRaises(ValueError):
-            b.inventory(self.state, -1)
+        with patch.object(c.shutil, "rmtree", side_effect=PermissionError("busy")):
+            data, issues = b.inventory(self.state)
+        self.assertTrue(issues)
+        self.assertFalse(data)
+        self.assertTrue(old.exists())
+        with self.assertRaisesRegex(ValueError, "已过期"):
+            self.preview(old.name)
+        self.assertEqual(b.inventory(self.state), ([], []))
+        self.assertFalse(old.exists())
+
+    def test_startup_cleans_both_roots_and_keeps_lock(self):
+        self.prefs()
+        old = self.b.backup.with_name("20240101-000000")
+        self.b.backup.rename(old)
+        (old / b.INDEX).chmod(stat.S_IREAD)
+        prior = self.state / "codex-expired" / old.name
+        prior.mkdir(parents=True)
+        (prior / "data").write_text("old")
+        unrecognized = old.parent / "manual"
+        unrecognized.mkdir()
+        partial = self.state / "partial"
+        partial.mkdir(exist_ok=True)
+        (partial / ("a" * 64 + ".part")).write_bytes(b"x")
+        with c.lock():
+            with self.assertRaises(RuntimeError):
+                b.inventory(self.state)
+        self.assertFalse(old.exists())
+        self.assertFalse(prior.exists())
+        self.assertTrue(unrecognized.exists())
+        self.assertEqual((self.home / "AGENTS.md").read_text(), "src")
+
+    def test_cleanup_skips_junctions_and_ordinary_backups(self):
+        self.prefs()
+        old = self.b.backup.with_name("20240101-000000")
+        old.mkdir()
+        ordinary = self.state / "backups" / old.name
+        ordinary.mkdir(parents=True)
+        link = old / "external"
+        subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", str(link), str(self.home)],
+            check=True,
+            capture_output=True,
+        )
+        self.addCleanup(link.rmdir)
+        data, issues = b.inventory(self.state)
+        self.assertTrue(issues)
+        self.assertTrue(link.is_dir())
+        self.assertTrue(ordinary.is_dir())
+        self.assertEqual([entry[1] for entry in data], [self.b.backup.name])
+        self.assertEqual((self.home / "AGENTS.md").read_text(), "src")
+
+    def test_shorter_legacy_setting_does_not_delete_recent_batch(self):
+        self.prefs()
+        folder = self.state / "codex-expired" / self.b.backup.name
+        folder.parent.mkdir()
+        self.b.backup.rename(folder)
+        data, issues = b.inventory(self.state)
+        self.assertFalse(issues)
+        self.assertEqual(data[0][1], folder.name)
+        self.assertTrue(b.preview(self.b, "codex-expired", folder.name)["files"])
 
     def test_skip_new_and_archived(self):
         uid = self.chat()

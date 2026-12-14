@@ -170,9 +170,9 @@ class CodexDialog(QDialog):
         self.stop.clicked.connect(self.cancel_wait)
         self.stop.hide()
         foot.addWidget(self.stop)
-        self.done = button("关闭")
-        self.done.clicked.connect(self.reject)
-        foot.addWidget(self.done)
+        self.close_button = button("关闭")
+        self.close_button.clicked.connect(self.reject)
+        foot.addWidget(self.close_button)
         recolor_buttons(self)
         self.reset()
         if switch:
@@ -290,7 +290,7 @@ class CodexDialog(QDialog):
         self.progress.setVisible(value)
         self.progress.setRange(0, 0)
         for w in (
-            self.done,
+            self.close_button,
             self.options,
             self.scan,
             self.tabs if self.switch else self.selection,

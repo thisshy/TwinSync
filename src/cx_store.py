@@ -324,13 +324,10 @@ class Store:
 
             # Called with the same local sync lock as normal transfers.
             if not undo:
-                try:
-                    backups.expire(self.state)
-                except (ValueError, OSError):
-                    pass
+                c.prune_codex_backups(self.state)
             self.backup = c.path(
                 self.state,
-                "codex-backups/" + time.strftime("%Y%m%d-%H%M%S") + "-" + str(time.time_ns()),
+                c.CODEX_BACKUP_DIR + "/" + time.strftime("%Y%m%d-%H%M%S") + "-" + str(time.time_ns()),
             )
             self.backup.mkdir(parents=True, exist_ok=False)
             backups.initialize(self.backup, undo)

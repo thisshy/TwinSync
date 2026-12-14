@@ -5,13 +5,11 @@ import time
 from PySide6.QtCore import Qt, QThread
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QComboBox,
     QDialog,
     QHBoxLayout,
     QHeaderView,
     QMessageBox,
     QProgressBar,
-    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -44,7 +42,6 @@ class CodexBackups(QDialog):
         self.store = store or Store()
         self.work = None
         self.entries = []
-        self.visible = []
         self.setWindowTitle("TwinSync  ·  Codex 备份")
         self.resize(900, 590)
         self.setMinimumSize(780, 490)
@@ -59,28 +56,13 @@ class CodexBackups(QDialog):
         title.addWidget(label("本机 Codex 备份", "h"))
         self.total = label("", "small")
         title.addWidget(self.total)
-        self.scope = QComboBox()
-        self.scope.addItem("保留中  ▾", backups.ACTIVE)
-        self.scope.addItem("已过期  ▾", backups.EXPIRED)
-        self.scope.currentIndexChanged.connect(self.render)
-        header.addWidget(self.scope)
         self.refresh = button("刷新", "scan")
         self.refresh.clicked.connect(lambda: self.reload())
         header.addWidget(self.refresh)
         opts, row = panel("toolbar", 14, 10, False)
         v.addWidget(opts)
-        row.addWidget(label("保留期限", "strong"))
-        self.days = QSpinBox()
-        self.days.setRange(0, 3650)
-        self.days.setSuffix(" 天")
-        self.days.setSpecialValueText("永久保留")
-        self.days.setMinimumSize(112, 34)
-        self.days.setToolTip("设为 0 表示永久保留")
-        row.addWidget(self.days)
-        self.save = button("保存")
-        self.save.clicked.connect(self.save_days)
-        row.addWidget(self.save)
-        hint = label("过期批次会移入「已过期」并尝试压缩，仍占用本机空间，可随时恢复。", "small")
+        row.addWidget(label(f"保留 {c.CODEX_BACKUP_DAYS} 天（两周）", "strong"))
+        hint = label("过期备份将自动永久删除，无法恢复。", "small")
         hint.setWordWrap(True)
         row.addWidget(hint, 1)
         t = self.table = QTableWidget(0, 4)
@@ -118,13 +100,13 @@ class CodexBackups(QDialog):
         self.go = button("预览恢复", "history", "primary")
         self.go.clicked.connect(self.preview)
         bottom.addWidget(self.go)
-        self.controls = [opts, t, self.scope, self.refresh, self.cancel]
+        self.controls = [t, self.refresh, self.cancel]
         recolor_buttons(self)
         self.reload()
 
     def enable(self):
         i = self.table.currentRow()
-        self.go.setEnabled(self.work is None and 0 <= i < len(self.visible) and self.visible[i][-1])
+        self.go.setEnabled(self.work is None and 0 <= i < len(self.entries) and self.entries[i][-1])
 
     def show_status(self, text):
         self.status.setText(text[:320])
@@ -156,13 +138,9 @@ class CodexBackups(QDialog):
         else:
             self.callback(task.result)
 
-    def save_days(self):
-        self.reload(self.days.value(), "已保存本机保留期限。")
-
-    def reload(self, keep=None, note=""):
+    def reload(self, note=""):
         def done(result):
-            self.entries, days, issues = result
-            self.days.setValue(days)
+            self.entries, issues = result
             self.render()
             self.show_status(
                 note + " ".join(issues)
@@ -170,19 +148,15 @@ class CodexBackups(QDialog):
                 else "选择一个批次查看恢复范围。恢复之前会另存本机当前版本。"
             )
 
-        self.run(
-            "正在检查本机备份和保留期限…", lambda: backups.inventory(self.store.state, keep), done
-        )
+        self.run("正在检查本机备份…", lambda: backups.inventory(self.store.state), done)
 
     def render(self):
-        self.visible = [item for item in self.entries if item[0] == self.scope.currentData()]
         total = size(sum(e[2] for e in self.entries))
-        current = size(sum(e[2] for e in self.visible))
-        self.total.setText(f"本机共 {total}   ·   当前列表 {len(self.visible)} 批，{current}")
+        self.total.setText(f"共 {len(self.entries)} 批备份   ·   占用 {total}")
         t = self.table
         t.setRowCount(0)
-        t.setRowCount(len(self.visible))
-        for i, (kind, name, n, tag, contents, ok) in enumerate(self.visible):
+        t.setRowCount(len(self.entries))
+        for i, (kind, name, n, tag, contents, ok) in enumerate(self.entries):
             stamp = time.strftime(
                 "%Y-%m-%d %H:%M:%S", time.localtime(c.backup_created_ns(name) / 1e9)
             )
@@ -193,7 +167,7 @@ class CodexBackups(QDialog):
         self.enable()
 
     def preview(self):
-        kind, name, *_ = self.visible[self.table.currentRow()]
+        kind, name, *_ = self.entries[self.table.currentRow()]
         self.run(
             "正在核对备份、账号和本机变化…",
             lambda: backups.preview(self.store, kind, name),

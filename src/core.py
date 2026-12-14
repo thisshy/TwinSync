@@ -782,21 +782,61 @@ def backup_created_ns(name):
         return None
 
 
-def prune_backups(now_ns=None):
-    cutoff = (time.time_ns() if now_ns is None else now_ns) - BACKUP_DAYS * 86400 * 10**9
-    root = STATE / "backups"
-    removed = 0
+CODEX_BACKUP_DAYS = 14
+# Include snapshots archived by releases that used a separate expired list.
+CODEX_BACKUP_DIR = "codex-backups"
+CODEX_BACKUP_DIRS = (CODEX_BACKUP_DIR, "codex-expired")
 
+
+def prune_backups(now_ns=None):
     def report(msg):
         try:
             history(msg)
         except OSError:
             pass
 
+    removed = _prune_snapshots(STATE / "backups", BACKUP_DAYS, now_ns, report)
+    if removed:
+        report(f"已清理 {removed} 个超过 {BACKUP_DAYS} 天的备份目录")
+    return removed
+
+
+def prune_codex_backups(state):
+    """Call with the state sync lock held. Only inspect TwinSync snapshot roots."""
+    issues = []
+    now = time.time_ns()
+    for kind in CODEX_BACKUP_DIRS:
+        _prune_snapshots(state / kind, CODEX_BACKUP_DAYS, now, issues.append)
+    return issues
+
+
+def _retry_readonly_snapshot_file(fn, path, error):
+    # A copied file may inherit the Windows read-only attribute.
+    if not isinstance(error, PermissionError) or fn not in (os.remove, os.unlink):
+        raise error
+    info = os.lstat(path)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        or not info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+    ):
+        raise error
+    os.chmod(path, stat.S_IWRITE)
+    fn(path)
+
+
+def _prune_snapshots(root, days, now_ns, report):
+    cutoff = (time.time_ns() if now_ns is None else now_ns) - days * 86400 * 10**9
+    removed = 0
     try:
         if not root.is_dir():
             return 0
-        if not root.is_absolute() or root.resolve(strict=True) != root:
+        if (
+            not root.is_absolute()
+            or root.resolve(strict=True) != root
+            or root.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
             report("备份目录指向其他位置，已跳过清理")
             return 0
         candidates = list(root.iterdir())
@@ -832,12 +872,13 @@ def prune_backups(now_ns=None):
             check_tree(target)
             if item.resolve(strict=True) != target:
                 continue
-            shutil.rmtree(target)
+            if root.name in CODEX_BACKUP_DIRS:
+                shutil.rmtree(target, onexc=_retry_readonly_snapshot_file)
+            else:
+                shutil.rmtree(target)
             removed += 1
         except OSError as exc:
             report("备份暂未清理 · " + item.name + " · " + str(exc))
-    if removed:
-        report(f"已清理 {removed} 个超过 {BACKUP_DAYS} 天的备份目录")
     return removed
 
 
@@ -851,15 +892,17 @@ def lock():
         f.close()
         raise RuntimeError("已有同步任务正在运行")
     prune_backups()
+    for issue in prune_codex_backups(STATE):
+        history("Codex · " + issue)
     try:
         partial = path(STATE, "partial")
         if partial.is_dir():
-            for f in partial.iterdir():
+            for part in partial.iterdir():
                 if (
-                    re.fullmatch(r"[0-9a-f]{64}\.part", f.name)
-                    and f.lstat().st_mtime < time.time() - 7 * 86400
+                    re.fullmatch(r"[0-9a-f]{64}\.part", part.name)
+                    and part.lstat().st_mtime < time.time() - 7 * 86400
                 ):
-                    f.unlink(missing_ok=True)
+                    part.unlink(missing_ok=True)
     except (ValueError, OSError):
         pass
     return f
