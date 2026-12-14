@@ -3,8 +3,10 @@ import sys
 
 import core as c
 from core import Stream
+from cx_launch import reopen_codex
+from cx_store import Store
 
-VERSION = "1.2.3"
+VERSION = "2.2.0"
 OPS = {
     fn.__name__: fn
     for fn in (
@@ -27,6 +29,9 @@ OPS = {
         c.history,
         c.mkdir,
         c.outgoing,
+        c.base_remove,
+        c.check_absent,
+        c.remove_synced,
     )
 }
 
@@ -42,16 +47,28 @@ def hello():
 
 
 OPS["hello"] = hello
+OPS["reopen_codex"] = reopen_codex
 
 
 def serve():
     src = sys.stdin.buffer
     dst = sys.stdout.buffer
     stream = Stream()
+    codex = Store()
     ops = OPS | {
         k: getattr(stream, k)
-        for k in ("start", "check_source", "read", "write", "finish", "close", "clear_bundle")
+        for k in (
+            "start",
+            "seek",
+            "check_source",
+            "read",
+            "write",
+            "finish",
+            "close",
+            "clear_bundle",
+        )
     }
+    ops.update({name: getattr(codex, name) for name in vars(Store) if name.startswith("cx_")})
 
     def respond(v, chunk=b""):
         dst.write(
@@ -83,6 +100,7 @@ def serve():
                 respond({"error": str(e)})
     finally:
         stream.close()
+        codex.cx_clear()
         guard.close()
 
 

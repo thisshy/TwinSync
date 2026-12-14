@@ -4,13 +4,51 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import core as c
+import network_info
+import worker
 from link import worker_command
 from settings import read_config, save_config, validate
 
 
 class Pairing(unittest.TestCase):
+    def test_public_profile_and_negotiation(self):
+        with tempfile.TemporaryDirectory() as d:
+            file = Path(d) / "config.json"
+            save_config(file, {"side": "laptop", "peer": "desktop-peer", "ignore": ["private"]})
+            with patch.multiple(c, CONFIG_FILE=file, CONFIG={}, SIDE="", OTHER="", REPOS={}):
+                self.assertTrue(c.configure())
+                self.assertEqual(c.OTHER, "desktop")
+                self.assertEqual(network_info.ping_args()[-1], "desktop-peer")
+                hello = worker.hello()
+                self.assertEqual(hello["side"], "laptop")
+                self.assertEqual(hello["ignore"], ["private"])
+                self.assertFalse(hello["allow_private_keys"])
+                self.assertNotIn("root", hello)
+                self.assertNotIn("peer", hello)
+
+    def test_desktop_folder_does_not_include_application_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            home = root / "work" / "TwinSync"
+            state = home / "state"
+            state.mkdir(parents=True)
+            (home / "config.json").write_text("{}")
+            (root / "work" / "notes.txt").write_text("demo")
+            hidden = root / "work" / ".hidden"
+            hidden.mkdir()
+            (hidden / "private.txt").write_text("demo")
+            with patch.multiple(c, HOME=home, STATE=state, ROOT=root, CONFIG={}, REPOS={}):
+                scan = c.file_scan(["work"])
+                self.assertEqual(set(scan["files"]), {"work/notes.txt"})
+                self.assertFalse(c.subfolders("work"))
+                for key in ("work/TwinSync/config.json", "work/.hidden/private.txt"):
+                    with self.assertRaises(ValueError):
+                        c.file_target(key, True)
+
     def test_role_has_no_dependency_on_the_local_machine_name(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "config.json"

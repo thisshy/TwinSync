@@ -1,25 +1,45 @@
+from pathlib import Path
+
+from PySide6.QtCore import QProcess, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import QLineEdit, QSizePolicy
+
+import network_info
+from appearance import (
+    apply_theme,
+    button,
+    icon,
+    label,
+    panel,
+    read_prefs,
+    recolor_buttons,
+    tone,
+    write_prefs,
+)
+from cx_dialog import CodexDialog
+from dialogs import Backups, Scopes, Settings
+from journal_ui import HistoryDialog
+from overview import Overview, build_stats
+
+TABS = ("同步总览", "文件", "冲突与删除", "Git 仓库", "详细记录")
 import sys
 import time
 import traceback
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QSize, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
-    QDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
-    QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -39,30 +59,17 @@ ACTIONS = {
     "desktop": "以台式机为准",
     "laptop": "以笔记本为准",
     "both": "保留两份",
+    "restore": "恢复缺失文件",
+    "remove": "同步删除（先备份）",
 }
-CSS = """
-QWidget{background:#f5f7fa;color:#182b3c;font:10pt 'Microsoft YaHei UI'}
-QLabel#title{font:700 20pt 'Segoe UI';color:#102d3a}
-QLabel#sub{color:#546b7a;font-size:10pt}
-QLabel#badge{background:#def2ec;color:#076251;border-radius:12px;padding:6px 14px;font-weight:600}
-QPushButton,QComboBox{border:1px solid #cbd7de;background:white;border-radius:6px;padding:7px 15px}
-QPushButton:hover{border-color:#168875;background:#edf8f5}
-QPushButton#go{background:#007b68;border:1px solid #007b68;color:white;font-weight:600}
-QPushButton#go:hover{background:#006759}
-QPushButton:disabled,QPushButton#go:disabled{background:#e7ecf1;color:#8b9ca9;border-color:#e7ecf1}
-QTabWidget::pane{border:1px solid #dce4e9;background:white}
-QTabBar::tab{padding:10px 17px;color:#627688;border-bottom:3px solid transparent}
-QTabBar::tab:selected{color:#007763;border-color:#007763;font-weight:600}
-QTableWidget,QPlainTextEdit,QListWidget{background:white;alternate-background-color:#f9fbfc;border:none;selection-background-color:#d8f4ed;selection-color:#003e36}
-QHeaderView::section{background:#ecf1f5;color:#445b6e;border:none;padding:8px;text-align:left}
-QProgressBar{border:none;background:#e1e8ed}QProgressBar::chunk{background:#008874}
-"""
 
 
 class Task(QThread):
     status = Signal(str)
+    route = Signal(str)
     result = Signal(object)
     applied = Signal(object)
+    progress = Signal(object)
 
     def __init__(self, job, refresh=None):
         super().__init__()
@@ -72,6 +79,8 @@ class Task(QThread):
     def run(self):
         try:
             with Session(self.status.emit) as s:
+                self.route.emit(s.route if isinstance(s.route, str) else "")
+                s.progress = lambda a, b, speed: self.progress.emit((a, b, speed))
                 if self.refresh is None:
                     out = self.job(s)
                 else:
@@ -113,9 +122,7 @@ def row(t, *values):
         it.setToolTip(str(v))
         t.setItem(i, j, it)
         if j == 0:
-            it.setForeground(
-                QColor("#006c59" if v not in ("冲突", "已跳过", "需处理") else "#ae4c14")
-            )
+            it.setForeground(QColor("#" + tone(3 if v in ("冲突", "单边删除", "需处理") else 0)[0]))
 
 
 def git_label(info):
@@ -133,212 +140,439 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(WINDOW_TITLE)
-        self.resize(1140, 730)
-        self.setMinimumSize(900, 560)
+        self.resize(1120, 700)
+        self.setMinimumSize(955, 630)
+        self.prefs = read_prefs()
+        if "last" not in self.prefs:
+            for entry in reversed(c.history().splitlines()):
+                if "  文件传输 " in entry and entry[:4].isdecimal():
+                    self.prefs["last"] = entry[5:16]
+                    break
+        self.selection = self.prefs.get("scope", [])
+        self.folders = c.folders()
+        self.known_dirs = []
+        self.task = None
+        self.busy = False
+        self.online = None
+        self.states = {}
+        self.keynames = []
+        self.route = ""
         w = QWidget()
+        w.setObjectName("canvas")
         self.setCentralWidget(w)
         v = QVBoxLayout(w)
-        v.setContentsMargins(26, 20, 26, 22)
-        v.setSpacing(14)
+        v.setContentsMargins(23, 15, 23, 13)
+        v.setSpacing(9)
         h = QHBoxLayout()
         v.addLayout(h)
+        h.setSpacing(10)
         logo = QLabel()
-        logo.setPixmap(self.windowIcon().pixmap(40, 40))
+        logo.setPixmap(self.windowIcon().pixmap(QSize(38, 38), self.devicePixelRatioF()))
         h.addWidget(logo)
-        title = QLabel("TwinSync")
-        title.setObjectName("title")
-        h.addWidget(title)
-        h.addSpacing(16)
-        h.addWidget(QLabel("台式机    ⇄    笔记本"))
+        h.addWidget(label("TwinSync", "brand"))
+        h.addWidget(label("v" + VERSION, "pill"))
         h.addStretch()
-        self.badge = QLabel("本机 · " + LABEL[c.SIDE])
-        self.badge.setObjectName("badge")
+        self.badge = label("检测连接中", "small")
         h.addWidget(self.badge)
-        self.summary = QLabel("先扫描差异，确认后再同步。两端都改过的文件会保留原样。")
-        self.summary.setWordWrap(True)
-        v.addWidget(self.summary)
-        h = QHBoxLayout()
-        v.addLayout(h)
+        h.addSpacing(5)
+        self.log = button("历史", "history", "plain")
+        self.vault = button("备份", "backup", "plain")
+        self.config = button("设置", "settings", "plain")
+        self.codex = button("Codex", "branch", "link")
+        self.codex.setToolTip("同步最近两周的 Codex 主对话、规则、记忆与自定义技能")
+        self.vault.setToolTip("本机文件备份。聊天与记忆备份在「Codex → 备份」中管理。")
+        self.codex.clicked.connect(self.open_codex)
+        for b in (self.codex, self.log, self.vault, self.config):
+            h.addWidget(b)
+        tools, bar = panel("toolbar", 10, 9, False)
+        v.addWidget(tools)
         self.mode = QComboBox()
         self.mode.addItems(["全部同步", "仅 Git 仓库", "仅本地文件"])
-        h.addWidget(self.mode)
-        self.scope = QPushButton("全部目录")
-        h.addWidget(self.scope)
-        self.keys = QCheckBox("包含私有库密钥")
-        h.addWidget(self.keys)
-        self.keys.setVisible(c.CONFIG.get("allow_private_keys") is True)
-        self.keys.setToolTip("仅限已验证的私有 GitHub 仓库，提交前逐项列出 .env、.key 和 .pem")
-        h.addStretch()
-        self.log = QPushButton("同步历史")
-        h.addWidget(self.log)
-        self.scan = QPushButton("扫描差异")
-        h.addWidget(self.scan)
-        self.go = QPushButton("一键同步")
-        self.go.setObjectName("go")
-        h.addWidget(self.go)
+        self.mode.setCurrentIndex(self.prefs.get("mode", 0))
+        self.scope = button("全部目录", "folder")
+        self.keys = QCheckBox(self)
+        self.keys.hide()
+        self.scan = button("扫描差异", "scan", "primary")
+        self.go = button("一键同步", "sync")
+        self.switch = button("切换到" + LABEL[c.OTHER], c.OTHER, "link")
+        self.switch.setToolTip("按当前目录范围核对文件、仓库和 Codex，复查后切换工作设备。")
+        self.switch.clicked.connect(lambda: self.open_codex(True))
+        self.scope_title()
+        bar.addWidget(self.mode)
+        bar.addWidget(self.scope)
+        bar.addWidget(self.switch)
+        bar.addStretch()
+        self.private = label("允许提交私有库密钥", "strong")
+        self.private.setStyleSheet("color:#cc741b")
+        self.private.hide()
+        bar.addWidget(self.private)
+        bar.addWidget(self.scan)
+        bar.addWidget(self.go)
+        build_stats(self, v)
+        h = QHBoxLayout()
+        v.addLayout(h)
+        self.flag = label()
+        h.addWidget(self.flag)
+        self.summary = label("", "strong")
+        self.summary.setWordWrap(True)
+        h.addWidget(self.summary, 1)
+        self.recent = label("", "small")
+        h.addWidget(self.recent)
         self.tabs = QTabWidget()
         v.addWidget(self.tabs, 1)
+        self.overview = Overview(self)
         self.repos = table(["状态", "仓库", "台式机", "笔记本", "远端 main"], 1)
-        self.files = table(["发送方向", "文件路径", "大小", "操作"], 1)
+        self.files = table(["方向", "文件路径", "大小", "操作"], 1)
+        self.files.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.files.setTextElideMode(Qt.ElideMiddle)
+        self.files.itemChanged.connect(self.count_files)
+        self.filePane = QWidget()
+        layout = QVBoxLayout(self.filePane)
+        layout.setContentsMargins(0, 10, 0, 0)
+        rowbar = QHBoxLayout()
+        layout.addLayout(rowbar)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索文件名、路径或扩展名")
+        self.search.setClearButtonEnabled(True)
+        rowbar.addWidget(self.search, 1)
+        self.direction = QComboBox()
+        self.direction.addItems(["全部方向", "台式机 → 笔记本", "笔记本 → 台式机"])
+        self.kind = QComboBox()
+        self.kind.addItems(["所有类型", "图片", "文档", "代码与文本", "其他", "目录"])
+        self.weight = QComboBox()
+        self.weight.addItems(["所有大小", "< 1 MB", "1 – 100 MB", "≥ 100 MB"])
+        for b in (self.direction, self.kind, self.weight):
+            rowbar.addWidget(b)
+            b.currentIndexChanged.connect(self.filter_files)
+        self.search.textChanged.connect(self.filter_files)
+        for name, on in [("全选可见", True), ("取消可见", False)]:
+            b = button(name)
+            b.clicked.connect(lambda _, check=on: self.tick_visible(check))
+            rowbar.addWidget(b)
+        layout.addWidget(self.files, 1)
+        self.selection_hint = label("", "small")
+        layout.addWidget(self.selection_hint)
         self.conf = table(
-            ["状态", "文件路径", "台式机 · 修改时间", "笔记本 · 修改时间", "处理方式"], 1
+            ["勾选 / 状态", "文件路径", "台式机 · 修改时间", "笔记本 · 修改时间", "处理方式"], 1
         )
-        self.conf.setTextElideMode(Qt.ElideLeft)
+        self.conf.setSelectionMode(QAbstractItemView.NoSelection)
+        self.conf.itemChanged.connect(self.count_choices)
+        self.conf.setTextElideMode(Qt.ElideMiddle)
         self.conf.verticalHeader().setDefaultSectionSize(53)
         self.conf.horizontalHeader().setSectionResizeMode(4, QHeaderView.Fixed)
-        self.conf.setColumnWidth(4, 194)
+        self.conf.setColumnWidth(4, 204)
         self.confPane = QWidget()
         layout = QVBoxLayout(self.confPane)
-        layout.setContentsMargins(6, 8, 6, 6)
+        layout.setContentsMargins(0, 10, 0, 0)
         tools = QHBoxLayout()
         layout.addLayout(tools)
-        tools.addWidget(QLabel("批量设置选中行"))
+        self.select_conf = QCheckBox("全选")
+        self.select_conf.setToolTip("勾选全部冲突和单边删除。勾选后仍需要指定处理方式。")
+        self.select_conf.clicked.connect(self.check_conflicts)
+        self.select_shortcut = QShortcut(QKeySequence.SelectAll, self.confPane)
+        self.select_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self.select_shortcut.activated.connect(lambda: self.check_conflicts(True))
+        tools.addWidget(self.select_conf)
         self.batch = QComboBox()
-        self.batch.setMinimumWidth(196)
         for key, name in ACTIONS.items():
             self.batch.addItem(name, key)
         tools.addWidget(self.batch)
-        assign = QPushButton("应用到选中行")
+        assign = button("应用到勾选行")
         assign.clicked.connect(self.assign)
         tools.addWidget(assign)
+        self.checked_hint = label("", "small")
+        tools.addWidget(self.checked_hint)
         tools.addStretch()
-        self.fix = QPushButton("只处理冲突")
-        self.fix.setObjectName("go")
+        self.fix = button("处理选中项", "", "primary")
         self.fix.clicked.connect(self.resolve)
         tools.addWidget(self.fix)
         layout.addWidget(self.conf)
-        tip = QLabel(
-            "点击文件路径后按 Ctrl+A 全选。按最新时间处理时，箭头指向被覆盖的一端，时间相同则跳过。"
+        layout.addWidget(
+            label(
+                "只执行已勾选且指定处理方式的行。恢复会补回缺失文件，同步删除会先在剩余一端备份。",
+                "small",
+            )
         )
-        tip.setObjectName("sub")
-        tip.setWordWrap(True)
-        layout.addWidget(tip)
         self.info = QPlainTextEdit()
         self.info.setReadOnly(True)
         for tab, t in zip(
-            (self.repos, self.files, self.confPane, self.info),
-            ("仓库", "文件", "冲突与删除", "详细记录"),
+            (self.overview, self.filePane, self.confPane, self.repos, self.info), TABS
         ):
             self.tabs.addTab(tab, t)
         self.bar = QProgressBar()
         self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(3)
+        self.bar.setFixedHeight(4)
         v.addWidget(self.bar)
-        self.status = QLabel()
-        self.status.setObjectName("sub")
-        v.addWidget(self.status)
-        self.selection = []
-        self.folders = c.folders()
-        self.task = None
-        self.busy = False
+        self.bar.hide()
+        h = QHBoxLayout()
+        v.addLayout(h)
+        self.status = label("", "small")
+        self.status.setMinimumWidth(0)
+        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        h.addWidget(self.status, 1)
+        self.rate = label("", "small")
+        h.addWidget(self.rate)
+        self.device = label("本机  " + LABEL[c.SIDE], "small")
+        h.addSpacing(10)
+        h.addWidget(self.device)
         self.mode.currentIndexChanged.connect(self.reset)
+        self.mode.currentIndexChanged.connect(self.remember)
         self.keys.toggled.connect(self.reset)
         self.scope.clicked.connect(self.choose)
         self.scan.clicked.connect(self.preview)
         self.go.clicked.connect(self.apply)
         self.log.clicked.connect(self.logs)
+        self.config.clicked.connect(self.settings)
+        self.vault.clicked.connect(self.backups)
+        self.probe = QProcess(self)
+        self.probe.finished.connect(self.probe_done)
+        self.ping = QProcess(self)
+        self.ping.finished.connect(self.route_done)
+        self.pulse = QTimer(self)
+        self.pulse.setInterval(30000)
+        self.pulse.timeout.connect(self.check_connection)
+        apply_theme(self, self.prefs.get("dark", False))
         self.reset()
+
+    def boot(self):
+        self.pulse.start()
+        if self.prefs.get("auto", True):
+            self.preview()
+        else:
+            self.check_connection()
+
+    def check_connection(self):
+        if self.busy or self.probe.state() != QProcess.NotRunning:
+            return
+        self.probe.start(
+            "ssh.exe",
+            [
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ConnectTimeout=5",
+                c.CONFIG["peer"],
+                "hostname",
+            ],
+        )
+        QTimer.singleShot(9000, self.probe, self.probe.kill)
+
+    def probe_done(self, code, *args):
+        hostname = (
+            bytes(self.probe.readAllStandardOutput()).decode("utf8", "replace").strip().lower()
+        )
+        self.probe.readAllStandardError()
+        if self.busy or not self.pulse.isActive():
+            return
+        ok = code == 0 and bool(hostname)
+        if self.plan and ok != self.plan["online"]:
+            self.reset()
+            self.summary.setText("设备连接已变化，请重新扫描。")
+        self.set_online(ok)
+        if ok and self.ping.state() == QProcess.NotRunning:
+            self.ping.start("tailscale.exe", network_info.ping_args())
+            QTimer.singleShot(7500, self.ping, self.ping.kill)
+
+    def route_done(self, *args):
+        text = bytes(self.ping.readAllStandardOutput()).decode("utf8", "replace")
+        self.ping.readAllStandardError()
+        if self.online and not self.busy:
+            self.set_route(network_info.route(text))
+
+    def set_route(self, value):
+        self.route = value
+        if self.online:
+            self.set_online(True)
+
+    def set_online(self, online):
+        self.online = online
+        fg, bg = tone(0 if online else 3 if online is False else 4)
+        text = "两台在线" if online else "仅本机" if online is False else "正在连接"
+        if online is False:
+            self.route = ""
+        if online and self.route:
+            text += "    ·    " + self.route
+        self.badge.setText("●   台式机   ⇄   笔记本    ·    " + text)
+        self.badge.setStyleSheet(
+            f"color:#{fg};background:#{bg};padding:7px 13px;border-radius:14px;font-weight:600"
+        )
+        self.badge.setToolTip(
+            "通过 SSH 确认设备。Tailscale 链路与往返延迟按最近一次探测显示，空闲时每 30 秒更新。"
+        )
+
+    def remember(self):
+        self.prefs.update(mode=self.mode.currentIndex(), scope=self.selection)
+        try:
+            write_prefs(self.prefs)
+        except OSError as e:
+            self.status.setText("偏好设置未保存 · " + str(e))
+
+    def scope_title(self):
+        names = ["桌面散放文件" if k == "." else k for k in self.selection]
+        title = (
+            names[0] if len(names) == 1 else f"已选 {len(names)} 个目录" if names else "全部目录"
+        )
+        self.scope.setText(title if len(title) <= 24 else "…" + title[-22:])
+        self.scope.setToolTip("\n".join(names) or "选择同步范围，包括普通文件夹的子目录")
 
     def reset(self):
         self.plan = None
         self.go.setEnabled(False)
         self.picks = {}
         self.fix.setEnabled(False)
+        self.needs_git = self.need_base = False
+        self.keys.setEnabled(not self.busy)
+        self.private.setVisible(self.keys.isChecked())
         for t in (self.repos, self.files, self.conf):
             t.setRowCount(0)
         for r in c.REPOS:
             if not self.selection or r in self.selection:
-                row(self.repos, "待扫描", r, "—", "—", c.REPOS[r].split("/")[0])
+                row(self.repos, "待扫描", r, "—", "—", "—")
         self.info.clear()
-        for i, name in enumerate(["仓库", "文件", "冲突与删除", "详细记录"]):
+        self.selection_hint.clear()
+        self.checked_hint.clear()
+        self.select_conf.setChecked(False)
+        for i, name in enumerate(TABS):
             self.tabs.setTabText(i, name)
-        self.status.setText("仅手动运行   ·   " + str(c.ROOT))
-        self.summary.setText("点击「扫描差异」查看待处理项目。扫描不会提交、推送或覆盖桌面文件。")
+        self.summary.setText("扫描后可查看同步方向和文件清单，确认后才会传输或提交。")
+        self.status.setText("桌面目录  " + str(c.ROOT))
+        self.flag.clear()
+        self.overview.display()
+        self.recent.setText("上次同步  " + self.prefs.get("last", "暂无记录"))
+        self.tabs.setCurrentIndex(0)
+        self.emphasis(False)
 
-    def logs(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("本机同步历史")
-        dlg.resize(770, 480)
-        box = QVBoxLayout(dlg)
-        text = QPlainTextEdit()
-        box.addWidget(text)
-        text.setReadOnly(True)
-        text.setPlainText(c.history() or "暂无记录")
-        text.verticalScrollBar().setValue(text.verticalScrollBar().maximum())
-        dlg.exec()
+    def emphasis(self, ready):
+        for b, on in [(self.scan, not ready), (self.go, ready)]:
+            b.setObjectName("primary" if on else "")
+            b.style().unpolish(b)
+            b.style().polish(b)
+        recolor_buttons(self)
+
+    def settings(self):
+        dlg = Settings(self)
+        if dlg.exec():
+            self.prefs.update(auto=dlg.auto.isChecked(), dark=dlg.dark.isChecked())
+            self.remember()
+            apply_theme(self, self.prefs["dark"])
+            self.keys.setChecked(dlg.keys.isChecked())
+            self.set_online(self.online)
+            self.overview.display(self.plan, self.states if self.plan else {})
+
+    def open_codex(self, switch=False):
+        if self.busy:
+            return
+        self.pulse.stop()
+        try:
+            dialog = CodexDialog(self, switch)
+            dialog.exec()
+            if dialog.changed_data and switch:
+                self.reset()
+                self.summary.setText("切换流程已结束，结果可在历史中查看。请重新扫描桌面差异。")
+            dialog.deleteLater()
+        finally:
+            self.pulse.start()
+
+    def backups(self):
+        try:
+            dlg = Backups(self)
+            dlg.exec()
+            if dlg.updated:
+                self.reset()
+                self.preview()
+        except Exception as e:
+            QMessageBox.warning(self, "无法读取本机备份", str(e))
 
     def choose(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("选择桌面目录")
-        dlg.resize(420, 490)
-        v = QVBoxLayout(dlg)
-        lst = QListWidget()
-        v.addWidget(lst)
-        for f in self.folders:
-            it = QListWidgetItem(f if f != "." else "桌面根目录散放的文件")
-            it.setData(Qt.UserRole, f)
-            it.setCheckState(
-                Qt.Checked if not self.selection or f in self.selection else Qt.Unchecked
-            )
-            lst.addItem(it)
-        h = QHBoxLayout()
-        v.addLayout(h)
-        for label, state in [("全选", Qt.Checked), ("清空", Qt.Unchecked)]:
-            b = QPushButton(label)
-            b.clicked.connect(
-                lambda checked=False, s=state: [
-                    lst.item(i).setCheckState(s) for i in range(lst.count())
-                ]
-            )
-            h.addWidget(b)
-        btn = QPushButton("确定")
-        btn.clicked.connect(dlg.accept)
-        h.addWidget(btn)
+        dlg = Scopes(self)
         if dlg.exec():
-            picks = [
-                lst.item(i).data(Qt.UserRole)
-                for i in range(lst.count())
-                if lst.item(i).checkState() == Qt.Checked
-            ]
-            if not picks:
-                return
-            self.selection = picks if len(picks) < lst.count() else []
-            self.scope.setText(f"已选 {len(picks)} 个目录" if self.selection else "全部目录")
+            self.selection = sorted(dlg.chosen)
+            self.scope_title()
             self.reset()
+            self.remember()
+
+    def logs(self):
+        dlg = HistoryDialog(self)
+        dlg.exec()
+        dlg.deleteLater()
 
     def start(self, job, callback, refresh=None):
+        if self.busy:
+            return
         self.report = None
-        self.confPane.setEnabled(False)
         self.busy = True
+        self.bar.show()
         self.bar.setRange(0, 0)
         self.go.setEnabled(False)
-        for b in (self.keys, self.mode, self.scan, self.scope):
+        for b in (
+            self.keys,
+            self.mode,
+            self.scan,
+            self.scope,
+            self.config,
+            self.vault,
+            self.codex,
+            self.switch,
+            self.filePane,
+            self.confPane,
+        ):
             b.setEnabled(False)
+        self.summary.setText("正在扫描所选目录…" if refresh is None else "正在执行已确认的操作…")
+        self.flag.clear()
         self.task = Task(job, refresh)
         self.task.status.connect(self.show_progress)
+        self.task.route.connect(self.set_route)
+        self.task.progress.connect(self.transfer_progress)
         self.task.applied.connect(self.action_result)
         self.callback = callback
         self.task.result.connect(self.done)
         self.task.start()
 
     def show_progress(self, msg):
-        self.status.setText(("自动刷新 · " if self.report is not None else "") + msg[:100])
+        self.status.setText(("自动复查 · " if self.report is not None else "") + msg[:110])
+        self.status.setToolTip(msg)
+
+    def transfer_progress(self, values):
+        current, total, speed = values
+        if not total:
+            return
+        self.bar.setRange(0, 1000)
+        self.bar.setValue(min(1000, int(1000 * current / total)))
+        seconds = max(0, int((total - current) / speed)) if speed else 0
+        left = f"   ·   预计 {seconds // 60} 分 {seconds % 60} 秒" if speed else ""
+        self.rate.setText(f"{current / total:.0%}   ·   {size(speed)}/s" + left)
 
     def action_result(self, report):
         self.report = report
         result, failed = report
         self.reset()
-        self.tabs.setCurrentIndex(3)
-        self.summary.setText(result[-1] + "   ·   正在刷新当前差异…")
+        self.tabs.setCurrentIndex(4)
+        self.bar.setRange(0, 0)
+        self.rate.clear()
+        self.summary.setText(result[-1] + "   ·   正在复查…")
         self.info.setPlainText("\n".join(result + ["未完成 · " + x for x in failed]))
         self.status.setText("正在核对两端最新状态…")
 
     def done(self, result):
         self.task.wait()
         self.busy = False
-        self.bar.setRange(0, 1)
-        self.bar.setValue(1)
-        for b in (self.keys, self.mode, self.scan, self.scope):
+        self.bar.hide()
+        self.rate.clear()
+        for b in (
+            self.keys,
+            self.mode,
+            self.scan,
+            self.scope,
+            self.config,
+            self.vault,
+            self.codex,
+            self.switch,
+            self.filePane,
+            self.confPane,
+        ):
             b.setEnabled(True)
         if not result[0]:
             if self.report is not None:
@@ -353,27 +587,38 @@ class Window(QMainWindow):
         self.callback(result[1])
 
     def preview(self):
+        if self.busy:
+            return
+        self.remember()
         args = (
             ["all", "git", "files"][self.mode.currentIndex()],
-            self.selection,
+            list(self.selection),
             self.keys.isChecked(),
         )
+        self.reset()
+        self.set_online(None)
         self.start(lambda session: session.scan(*args), self.display)
 
     def display(self, p):
         self.plan = p
         self.folders = p["folders"]
         self.picks = {}
-        self.confPane.setEnabled(True)
+        self.states = {}
+        self.known_dirs = sorted(set(self.known_dirs) | set(p.get("tree", [])))
+        self.set_online(p["online"])
         for t in (self.repos, self.files, self.conf):
             t.setRowCount(0)
-        self.badge.setText("两台在线" if p["online"] else "仅本机 · " + LABEL[c.SIDE])
+        self.files.blockSignals(True)
+        self.files.setUpdatesEnabled(False)
+        self.search.clear()
+        for box in (self.direction, self.kind, self.weight):
+            box.setCurrentIndex(0)
         lines = list(p["errors"])
         self.keynames = []
         lines.extend("已核对链接目录 · " + k for k in p.get("linked", []))
-        lines.extend("两端跳过受保护路径 · " + k for k in p.get("blocked", []))
+        lines.extend("跳过受保护路径 · " + k for k in p.get("blocked", []))
         if p.get("line_only"):
-            lines.append(f"仅换行符不同的 {len(p['line_only'])} 个文件按相同处理，原件未改动。")
+            lines.append(f"仅换行不同的 {len(p['line_only'])} 个文件按相同处理。")
         for r, pair in p["git"].items():
             hub = pair.get("desktop", pair.get("laptop"))
             ref = hub.get("ref") or ""
@@ -399,6 +644,7 @@ class Window(QMainWindow):
                 tag = "对齐版本"
             elif any(x.get("rules") for x in pair.values()):
                 tag = "配置规则"
+            self.states[r] = tag
             row(
                 self.repos,
                 tag,
@@ -407,20 +653,17 @@ class Window(QMainWindow):
                 git_label(pair.get("laptop")),
                 ref[:7] or "—",
             )
-        total = 0
+        self.needs_git = any(x not in ("已对齐", "需处理") for x in self.states.values())
+        self.need_base = any(p.get("base", {}).get(k) != v for k, v in p["equal"].items())
         for k, s in p["ops"]:
             dst = "laptop" if s == "desktop" else "desktop"
             n = p["files"][s][k][1]
-            total += n
-            row(
-                self.files,
-                LABEL[s] + " → " + LABEL[dst],
-                k,
-                size(n),
-                "备份后更新" if k in p["files"][dst] else "新增",
-            )
+            self.file_entry(k, s, n, "备份后更新" if k in p["files"][dst] else "新增")
         for k, d in p["dirs"]:
-            row(self.files, "补到" + LABEL[d], k + "/", "—", "新建目录")
+            self.file_entry(k, "desktop" if d == "laptop" else "laptop", 0, "新建目录")
+        self.files.blockSignals(False)
+        self.files.setUpdatesEnabled(True)
+        self.conf.blockSignals(True)
         for tag, files in [("冲突", p["conf"]), ("单边删除", p["deleted"])]:
             for k in files:
 
@@ -428,114 +671,238 @@ class Window(QMainWindow):
                     info = p["files"][s].get(k)
                     if not info:
                         return "缺失"
-                    stamp = time.strftime(
-                        "%Y-%m-%d %H:%M:%S", time.localtime(info[2] // 1000000000)
-                    )
+                    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(info[2] // 10**9))
                     return stamp + "\n  " + size(info[1]) + " · " + info[0][:7]
 
-                row(self.conf, tag, k, desc("desktop"), desc("laptop"), "跳过")
-                if tag == "冲突":
-                    pick = QComboBox()
-                    index = self.conf.rowCount() - 1
-                    for col, side in enumerate(("desktop", "laptop"), 2):
-                        meta = p["files"][side].get(k)
-                        if meta:
-                            stamp = time.strftime(
-                                "%Y-%m-%d %H:%M:%S", time.localtime(meta[2] // 1000000000)
-                            )
-                            self.conf.item(index, col).setToolTip(
-                                f"{stamp}.{meta[2] % 1000000000:09d}"
-                            )
-                    for act, name in ACTIONS.items():
-                        if act in LABEL and k not in p["files"][act]:
-                            continue
-                        if act in ("both", "latest") and any(
-                            k not in d for d in p["files"].values()
-                        ):
-                            continue
-                        pick.addItem(name, act)
-                    self.picks[k] = pick
-                    self.conf.setCellWidget(self.conf.rowCount() - 1, 4, pick)
-                    pick.currentIndexChanged.connect(
-                        lambda _, key=k, i=index: self.choice_changed(key, i)
-                    )
+                row(self.conf, tag, k, desc("desktop"), desc("laptop"), "")
+                pick = QComboBox()
+                i = self.conf.rowCount() - 1
+                self.conf.item(i, 0).setCheckState(Qt.Unchecked)
+                self.conf.item(i, 0).setForeground(self.conflict_color(tag == "单边删除"))
+                for col, side in enumerate(("desktop", "laptop"), 2):
+                    meta = p["files"][side].get(k)
+                    if meta:
+                        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(meta[2] // 10**9))
+                        self.conf.item(i, col).setToolTip(f"{stamp}.{meta[2] % 10**9:09d}")
+                for act, name in ACTIONS.items():
+                    if act != "skip" and (tag == "单边删除") != (act in ("restore", "remove")):
+                        continue
+                    if act in LABEL and k not in p["files"][act]:
+                        continue
+                    if act in ("both", "latest") and any(k not in d for d in p["files"].values()):
+                        continue
+                    pick.addItem(name, act)
+                self.picks[k] = pick
+                self.conf.setCellWidget(i, 4, pick)
+                pick.currentIndexChanged.connect(lambda _, key=k, i=i: self.choice_changed(key, i))
+        self.conf.blockSignals(False)
         self.count_choices()
-        self.info.setPlainText("\n".join(lines + self.keynames) or "没有待处理的 Git 修改。")
-        for i, (title, n) in enumerate(
-            [
-                ("仓库", len(p["git"])),
-                ("文件", self.files.rowCount()),
-                ("冲突与删除", self.conf.rowCount()),
-            ]
-        ):
-            self.tabs.setTabText(i, f"{title}  {n}")
-        self.summary.setText(
-            f"待传输 {len(p['ops'])} 个文件，合计 {size(total)}    ·    内容相同 {len(p['equal'])} 个    ·    冲突 {len(p['conf'])} 个    ·    单边删除 {len(p['deleted'])} 个"
+        self.info.setPlainText(
+            "\n".join(lines + self.keynames) or "没有待处理的 Git 修改或扫描提示。"
         )
-        self.status.setText(
-            f"扫描完成   ·   {len(p['errors'])} 条提示，见详细记录   ·   尚未执行同步"
-        )
-        needs_git = any(
-            self.repos.item(i, 0).text().strip() != "已对齐" for i in range(self.repos.rowCount())
-        )
-        self.tabs.setCurrentIndex(
-            2
-            if p["conf"] and not p["ops"] and not needs_git
-            else (0 if p["git"] else (1 if p["online"] else 3))
-        )
-        self.needs_git = needs_git
-        self.need_base = any(p.get("base", {}).get(k) != v for k, v in p["equal"].items())
-        self.go.setEnabled(bool(needs_git or p["ops"] or p["dirs"] or self.need_base))
-        if (
-            not p["errors"]
-            and not needs_git
-            and not p["ops"]
-            and not p["dirs"]
-            and not p["conf"]
-            and not p["deleted"]
-        ):
-            self.status.setText(
-                "扫描完成   ·   所选范围已对齐"
-                + ("，点击「一键同步」保存初始记录" if self.need_base else "")
+        for i, n in ((1, self.files.rowCount()), (2, self.conf.rowCount()), (3, len(p["git"]))):
+            self.tabs.setTabText(i, f"{TABS[i]}  {n}")
+        self.overview.display(p, self.states)
+        self.filter_files()
+        self.status.setText("扫描完成   ·   " + time.strftime("%H:%M:%S") + "   ·   未执行同步")
+        pending = self.files.rowCount() or self.conf.rowCount() or self.needs_git
+        if p["errors"]:
+            self.summary.setText(
+                f"有 {len(p['errors'])} 条提示，部分状态尚未核实，请查看详细记录。"
             )
+            self.flag.setPixmap(icon("alert", "#" + tone(3)[0]).pixmap(20, 20))
+        elif not pending:
+            self.summary.setText(
+                ("所选仓库已对齐" if p["mode"] == "git" else "所选范围已对齐")
+                + ("，请保存初始同步记录。" if self.need_base else "，没有待处理的差异。")
+            )
+            self.status.setText("扫描完成   ·   所选范围已对齐")
+            self.flag.setPixmap(icon("check", "#" + tone()[0]).pixmap(20, 20))
+        else:
+            self.flag.setPixmap(icon("sync", "#" + tone()[0]).pixmap(20, 20))
+            where = (
+                [f"{LABEL[s]}发出 {sum(1 for _, src in p['ops'] if src == s)} 个" for s in LABEL]
+                if p["ops"]
+                else []
+            )
+            if p["dirs"]:
+                where.append(f"新建 {len(p['dirs'])} 个目录")
+            if p["conf"] or p["deleted"]:
+                where.append("冲突与单边删除需单独处理")
+            self.summary.setText("    ·    ".join(where) or "请核对 Git 变更后再同步。")
+        self.tabs.setCurrentIndex(
+            1
+            if self.files.rowCount()
+            else 2
+            if self.conf.rowCount()
+            else 3
+            if self.needs_git
+            else 4
+            if p["errors"]
+            else 0
+        )
+
+    def file_entry(self, key, side, n, action):
+        folder = action == "新建目录"
+        dst = "laptop" if side == "desktop" else "desktop"
+        ext = Path(key).suffix.lower()
+        kind = (
+            5
+            if folder
+            else 1
+            if ext in (".jpg", ".jpeg", ".webp", ".png", ".svg", ".gif", ".tiff", ".bmp")
+            else 2
+            if ext in (".docx", ".pptx", ".xlsx", ".pdf", ".doc", ".ppt", ".xls", ".odt")
+            else 3
+            if c.textpath(key)
+            else 4
+        )
+        row(
+            self.files,
+            LABEL[side] + " → " + LABEL[dst],
+            key + ("/" if folder else ""),
+            "—" if folder else size(n),
+            action,
+        )
+        i = self.files.rowCount() - 1
+        check = self.files.item(i, 0)
+        check.setData(Qt.UserRole, (key, side, n, kind))
+        check.setCheckState(Qt.Checked)
+        self.files.item(i, 1).setIcon(
+            icon(
+                {1: "picture", 5: "folder", 3: "branch"}.get(kind, "file"),
+                "#" + tone({1: 1, 2: 3, 3: 2}.get(kind, 0))[0],
+                16,
+            )
+        )
+
+    def filter_files(self):
+        if self.files.signalsBlocked():
+            return
+        term = self.search.text().casefold().strip()
+        d = self.direction.currentIndex()
+        kind = self.kind.currentIndex()
+        weight = self.weight.currentIndex()
+        for i in range(self.files.rowCount()):
+            k, s, n, t = self.files.item(i, 0).data(Qt.UserRole)
+            match = (
+                term in k.casefold()
+                and (not d or s == ("desktop" if d == 1 else "laptop"))
+                and (not kind or kind == t)
+                and (
+                    not weight
+                    or (t != 5 and weight == (1 if n < 2**20 else 2 if n < 100 * 2**20 else 3))
+                )
+            )
+            self.files.setRowHidden(i, not match)
+        self.count_files()
+
+    def tick_visible(self, on):
+        self.files.blockSignals(True)
+        for i in range(self.files.rowCount()):
+            if not self.files.isRowHidden(i):
+                self.files.item(i, 0).setCheckState(Qt.Checked if on else Qt.Unchecked)
+        self.files.blockSignals(False)
+        self.count_files()
+
+    def checked(self):
+        return [
+            (i, self.files.item(i, 0).data(Qt.UserRole))
+            for i in range(self.files.rowCount())
+            if self.files.item(i, 0).checkState() == Qt.Checked
+        ]
+
+    def count_files(self, *_):
+        if not self.plan:
+            return
+        items = self.checked()
+        hidden = sum(self.files.isRowHidden(i) for i, x in items)
+        total = sum(x[2] for i, x in items)
+        hint = f"已选 {len(items)} / {self.files.rowCount()} 项   ·   {size(total)}"
+        if hidden:
+            hint += f"   ·   其中 {hidden} 项被筛选隐藏，仍会同步"
+        self.selection_hint.setText(hint)
+        ready = bool(items or self.needs_git or self.need_base)
+        self.go.setEnabled(ready and not self.busy)
+        self.go.setText(
+            "保存同步记录" if self.need_base and not items and not self.needs_git else "一键同步"
+        )
+        self.emphasis(ready)
+
+    def selected_plan(self):
+        chosen = {x[0] for _, x in self.checked()}
+        p = self.plan
+        return dict(
+            p,
+            ops=[x for x in p["ops"] if x[0] in chosen],
+            dirs=[x for x in p["dirs"] if x[0] in chosen],
+        )
+
+    def conflict_color(self, deleted):
+        red = "#ff8585" if QApplication.instance().property("twDark") else "#c0393d"
+        return QColor(red if deleted else "#" + tone(3)[0])
 
     def choice_changed(self, key, i):
-        pick = self.picks[key]
-        method = pick.currentData()
+        method = self.picks[key].currentData()
+        self.conf.blockSignals(True)
         item = self.conf.item(i, 0)
-        text = "冲突"
+        text = "单边删除" if key in self.plan["deleted"] else "冲突"
         if method == "latest":
             src = latest_source(self.plan["files"], key)
             text = {"desktop": "台式 → 笔记本", "laptop": "笔记本 → 台式", None: "同时间 · 跳过"}[
                 src
             ]
+        if method in ("restore", "remove"):
+            present = "desktop" if key in self.plan["files"]["desktop"] else "laptop"
+            text = (
+                "删除 · " + LABEL[present]
+                if method == "remove"
+                else "恢复至" + ("笔记本" if present == "desktop" else "台式机")
+            )
         item.setText("  " + text + "  ")
         item.setToolTip(text)
-        item.setForeground(QColor("#006c59" if "→" in text else "#ae4c14"))
+        item.setCheckState(Qt.Checked if method != "skip" else Qt.Unchecked)
+        item.setForeground(self.conflict_color(key in self.plan["deleted"]))
+        self.conf.blockSignals(False)
         self.count_choices()
 
     def choices(self):
         return {
             k: b.currentData()
-            for k, b in self.picks.items()
-            if b.currentData() != "skip"
+            for i, (k, b) in enumerate(self.picks.items())
+            if self.conf.item(i, 0).checkState() == Qt.Checked
+            and b.currentData() != "skip"
             and (b.currentData() != "latest" or latest_source(self.plan["files"], k))
         }
 
-    def count_choices(self):
+    def count_choices(self, *_):
         n = len(self.choices()) if self.plan else 0
-        self.fix.setText(f"只处理所选冲突（{n}）")
+        ticked = sum(
+            self.conf.item(i, 0).checkState() == Qt.Checked for i in range(self.conf.rowCount())
+        )
+        self.select_conf.setChecked(ticked > 0 and ticked == self.conf.rowCount())
+        self.checked_hint.setText(f"已勾选 {ticked} 项，跳过 {ticked - n} 项" if ticked else "")
+        self.fix.setText(f"执行已设操作（{n}）")
         self.fix.setEnabled(bool(n) and bool(self.plan))
 
+    def check_conflicts(self, checked):
+        self.conf.blockSignals(True)
+        for i in range(self.conf.rowCount()):
+            self.conf.item(i, 0).setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        self.conf.blockSignals(False)
+        self.count_choices()
+
     def assign(self):
-        selected = self.conf.selectionModel().selectedRows()
+        selected = [
+            i
+            for i in range(self.conf.rowCount())
+            if self.conf.item(i, 0).checkState() == Qt.Checked
+        ]
         if not selected:
-            QMessageBox.information(self, "选择文件", "先在文件路径列选中要批量设置的行。")
+            QMessageBox.information(self, "选择文件", "先勾选要批量设置的行。")
             return
-        for it in selected:
-            b = self.conf.cellWidget(it.row(), 4)
-            if b is None:
-                continue
+        for i in selected:
+            b = self.conf.cellWidget(i, 4)
             idx = b.findData(self.batch.currentData())
             if idx >= 0:
                 b.setCurrentIndex(idx)
@@ -546,6 +913,7 @@ class Window(QMainWindow):
         if not p or not actions:
             return
         lines = []
+        deletes = []
         for k, act in actions.items():
             if act == "latest":
                 direction = (
@@ -554,35 +922,38 @@ class Window(QMainWindow):
                     else "笔记本 → 台式机"
                 )
                 lines.append(direction + "（较新） · " + k)
+            elif act in ("remove", "restore"):
+                present = "desktop" if k in p["files"]["desktop"] else "laptop"
+                if act == "remove":
+                    deletes.append(LABEL[present] + " · " + k)
+                    lines.append("删除 " + deletes[-1])
+                else:
+                    lines.append("从" + LABEL[present] + "恢复 · " + k)
             else:
                 lines.append(ACTIONS[act] + " · " + k)
             if act == "both":
                 lines.append("  另存为 " + copy_name(k, p["files"]["laptop"][k]))
         prompt = QMessageBox(self)
-        prompt.setWindowTitle("确认处理冲突")
-        prompt.setIcon(QMessageBox.Question)
-        prompt.setText(f"处理选好的 {len(actions)} 个文件？")
-        resolved = [
-            latest_source(p["files"], k) if act == "latest" else act for k, act in actions.items()
-        ]
-        stats = "，".join(
-            f"{label} {resolved.count(a)} 个"
-            for a, label in [
-                ("desktop", "台式机 → 笔记本"),
-                ("laptop", "笔记本 → 台式机"),
-                ("both", "保留两份"),
-            ]
-            if a in resolved
-        )
-        if "both" in resolved:
+        prompt.setTextFormat(Qt.PlainText)
+        prompt.setWindowTitle("确认处理冲突与删除")
+        prompt.setIcon(QMessageBox.Warning if deletes else QMessageBox.Question)
+        prompt.setText(f"处理所选的 {len(actions)} 个文件？")
+        stats = "覆盖和删除前会先备份，保留 15 天。此操作不执行 Git。"
+        if deletes:
+            stats += (
+                f"\n\n将删除剩余一端的 {len(deletes)} 个文件\n"
+                + "\n".join(deletes[:4])
+                + ("\n完整列表见详情。" if len(deletes) > 4 else "")
+            )
+        if "both" in actions.values():
             stats += "\n保留两份时，原名采用台式机版本，笔记本版本另存为副本。"
         if "latest" in actions.values():
-            stats += "\n已按修改时间逐项判断，展开详情可查看每个文件的方向。"
-        prompt.setInformativeText(
-            stats + "\n\n覆盖前自动备份，保留 15 天。仅处理所选文件，不执行 Git 操作。"
-        )
+            stats += "\n已按修改时间逐项判断，展开详情可查看传输方向。"
+        prompt.setInformativeText(stats)
         prompt.setDetailedText("\n".join(lines))
-        confirm = prompt.addButton("确认处理", QMessageBox.AcceptRole)
+        confirm = prompt.addButton(
+            "确认处理并删除" if deletes else "确认处理", QMessageBox.AcceptRole
+        )
         cancel = prompt.addButton("取消", QMessageBox.RejectRole)
         prompt.setDefaultButton(cancel)
         prompt.exec()
@@ -590,73 +961,72 @@ class Window(QMainWindow):
             self.run_action(p, lambda s: s.resolve(p, actions), False)
 
     def apply(self):
-        if self.plan and self.choices():
+        if not self.plan:
+            return
+        if self.choices():
             QMessageBox.information(
-                self,
-                "已选择冲突处理方式",
-                "请先点「只处理所选冲突」，或者把处理方式改回「暂时跳过」。",
+                self, "已有单独处理选项", "请先处理冲突与删除，或把处理方式改回「暂时跳过」。"
             )
             self.tabs.setCurrentIndex(2)
             return
-        p = self.plan
-        if not p:
-            return
-        msg = self.summary.text() + "\n\n"
-        if p["git"]:
-            msg += "提交预览中的文本改动，更新 .gitignore，合并 main 并推送到各仓库原远端。公开仓库的提交会公开可见。\n"
+        p = self.selected_plan()
+        data = sum(p["files"][s][k][1] for k, s in p["ops"])
+        msg = f"传输 {len(p['ops'])} 个文件，共 {size(data)}，新建 {len(p['dirs'])} 个目录。\n"
+        hidden = sum(self.files.isRowHidden(i) for i, x in self.checked())
+        if hidden:
+            msg += f"其中包含 {hidden} 个被筛选隐藏的勾选项。\n"
+        if self.needs_git:
+            msg += "将按预览提交并推送 main，公开仓库的提交会公开可见。\n"
+        if self.need_base:
+            msg += "记录内容一致的文件，供以后判断修改和删除。\n"
         if p["files"]:
-            msg += "覆盖前自动备份，保留 15 天。冲突和单边删除会跳过。\n"
+            msg += "覆盖前自动备份 15 天，冲突和单边删除会跳过。\n"
         if not p["online"]:
             msg += "另一台电脑未连接，本次只处理本机 Git。\n"
         if self.keynames:
-            msg += "\n以下敏感文件会进入私有仓库历史：\n" + "\n".join(self.keynames) + "\n"
-        if (
-            QMessageBox.question(
-                self,
-                "确认本次同步",
-                msg + "\n现在同步吗？",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            != QMessageBox.Yes
-        ):
-            return
-        self.run_action(p, lambda s: s.apply(p, True), True)
+            msg += "\n以下敏感文件会进入私有仓库历史\n" + "\n".join(self.keynames) + "\n"
+        box = QMessageBox(self)
+        box.setWindowTitle("确认本次同步")
+        box.setTextFormat(Qt.PlainText)
+        box.setText("现在执行所选操作？")
+        box.setInformativeText(msg.strip())
+        details = [LABEL[s] + " 发出 · " + k for k, s in p["ops"]] + [
+            "新建 · " + k for k, s in p["dirs"]
+        ]
+        details += [r + " · " + tag for r, tag in self.states.items() if tag != "已对齐"]
+        if details:
+            box.setDetailedText("\n".join(details))
+        ok = box.addButton("确认同步", QMessageBox.AcceptRole)
+        box.setDefaultButton(box.addButton("取消", QMessageBox.RejectRole))
+        box.exec()
+        if box.clickedButton() == ok:
+            self.run_action(p, lambda s: s.apply(p, True), True)
 
     def run_action(self, plan, job, fetch_remote):
         args = (plan["mode"], list(plan["selected"]), self.keys.isChecked(), fetch_remote)
-        self.start(job, self.finished, refresh=args)
+        self.start(job, self.finished, args)
 
     def finished(self, p):
         result, failed = self.report
         self.display(p)
         details = self.info.toPlainText()
-        label = "操作结果\n" + "\n".join(result + ["未完成 · " + x for x in failed])
-        self.info.setPlainText(label + "\n\n刷新后的检查记录\n" + details)
-        issues = len(p["errors"])
-        when = time.strftime("%H:%M:%S")
-        if failed or issues:
-            self.tabs.setCurrentIndex(3)
+        report = "操作结果\n" + "\n".join(result + ["未完成 · " + x for x in failed])
+        self.info.setPlainText(report + "\n\n复查记录\n" + details)
+        if failed or p["errors"]:
+            self.tabs.setCurrentIndex(4)
             self.status.setText(
-                f"{when}  已复查   ·   未完成 {len(failed)} 项   ·   检查提示 {issues} 条，见详细记录"
+                f"已复查   ·   未完成 {len(failed)} 项   ·   {len(p['errors'])} 条提示"
             )
-            if issues:
-                self.summary.setText("部分状态未能核实   ·   " + self.summary.text())
+            self.summary.setText("仍有项目未完成或无法核实，请查看详细记录。")
         else:
+            self.prefs["last"] = time.strftime("%m-%d %H:%M")
+            self.remember()
+            self.recent.setText("上次同步  " + self.prefs["last"])
             pending = bool(self.needs_git or p["ops"] or p["dirs"] or p["conf"] or p["deleted"])
-            if p["ops"] or p["dirs"]:
-                self.tabs.setCurrentIndex(1)
-            elif p["conf"] or p["deleted"]:
-                self.tabs.setCurrentIndex(2)
-            elif self.needs_git:
-                self.tabs.setCurrentIndex(0)
-            else:
-                self.tabs.setCurrentIndex(3)
             self.status.setText(
-                when
-                + "  已自动刷新   ·   "
+                "已自动复查   ·   "
                 + ("仅显示剩余差异" if pending else "所选范围已对齐")
-                + "   ·   本次结果见「详细记录」"
+                + "   ·   本次结果见详细记录"
             )
 
     def closeEvent(self, event):
@@ -664,6 +1034,13 @@ class Window(QMainWindow):
             event.ignore()
             self.status.setText("正在处理，请完成后再关闭。")
         else:
+            self.pulse.stop()
+            if self.probe.state() != QProcess.NotRunning:
+                self.probe.kill()
+                self.probe.waitForFinished(1000)
+            if self.ping.state() != QProcess.NotRunning:
+                self.ping.kill()
+                self.ping.waitForFinished(1000)
             event.accept()
 
 
@@ -673,9 +1050,15 @@ if __name__ == "__main__":
         sys.exit(0)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setStyleSheet(CSS)
-    icon = c.HOME / ("app" if getattr(sys, "frozen", False) else "src") / "app.ico"
-    app.setWindowIcon(QIcon(str(icon)))
+    app.setWindowIcon(
+        QIcon(
+            str(
+                (c.HOME / "app" / "app.ico")
+                if getattr(sys, "frozen", False)
+                else Path(__file__).with_name("app.ico")
+            )
+        )
+    )
     from setup_dialog import configure
 
     try:
@@ -694,12 +1077,10 @@ if __name__ == "__main__":
             pass
     w = Window()
     w.show()
-    if "--preview" in sys.argv:
-        from PySide6.QtCore import QTimer
-
-        QTimer.singleShot(200, w.preview)
     if "--test" in sys.argv:
-        from PySide6.QtCore import QTimer
-
         QTimer.singleShot(500, app.quit)
+    elif "--preview" in sys.argv:
+        QTimer.singleShot(150, w.preview)
+    else:
+        QTimer.singleShot(150, w.boot)
     sys.exit(app.exec())

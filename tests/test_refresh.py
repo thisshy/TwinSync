@@ -37,6 +37,9 @@ class Refresh(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch("main.c.folders", return_value=["X"]))
+        self.enterContext(patch("main.read_prefs", return_value={}))
+        self.enterContext(patch("main.write_prefs"))
+        self.enterContext(patch("main.c.history", return_value=""))
         self.window = Window()
         self.addCleanup(self.window.close)
         self.window.keys.setChecked(True)

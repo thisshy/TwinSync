@@ -28,4 +28,5 @@ Copy-Item -LiteralPath "$dist\TwinSyncUI" -Destination "$release\app" -Recurse
 Rename-Item -LiteralPath "$release\app\TwinSyncUI.exe" -NewName 'TwinSync.exe'
 Copy-Item -LiteralPath "$dist\TwinSyncWorker.exe",$icon -Destination "$release\app"
 Copy-Item -LiteralPath 'config.example.json','README.md','LICENSE' -Destination $release
+Copy-Item -LiteralPath 'docs' -Destination $release -Recurse
 Write-Output "Ready: $release\app\TwinSync.exe"

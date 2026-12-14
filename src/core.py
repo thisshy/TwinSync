@@ -48,7 +48,7 @@ NAMES = set(
     "readme license makefile dockerfile cmakelists.txt copying notice justfile gemfile requirements.txt".split()
 )
 SKIP = set(
-    ".git .hg .svn .idea .vscode node_modules .venv venv __pycache__ .pytest_cache .mypy_cache .ruff_cache .ipynb_checkpoints .tox .cache .next .nuxt .turbo .angular .gradle .vs .parcel-cache .ssh .gnupg .aws .DS_Store desktop.ini thumbs.db .envdir".lower().split()
+    ".git .hg .svn .idea .vscode node_modules .venv venv __pycache__ .pytest_cache .mypy_cache .ruff_cache .ipynb_checkpoints .tox .cache .next .nuxt .turbo .angular .gradle .vs .parcel-cache .ssh .gnupg .aws .codex .DS_Store desktop.ini thumbs.db .envdir".lower().split()
 )
 JUNK = tuple(
     ".lnk .url .tmp .temp .swp .swo .crdownload .part .pyc .pyo .log .aux .blg .fdb_latexmk .fls .synctex.gz .synctex .out .toc .nav .snm .xdv .bcf .run.xml .twinsync-part".split()
@@ -355,12 +355,14 @@ def file_scan(folders):
     dirs = []
     blocked = []
     linked = []
+    selected = set(folders)
+    ancestors = {"/".join(k.split("/")[:i]) for k in selected for i in range(1, k.count("/") + 1)}
     db = sqlite3.connect(STATE / "hash.sqlite")
     db.execute("create table if not exists cache(k text primary key, stamp text, sha text)")
     db.execute("create table if not exists comparisons(k text primary key, raw text, norm text)")
     excludes = [s.casefold().strip("/") for s in CONFIG.get("ignore", [])]
 
-    def walk(base, rel="", repo=False):
+    def walk(base, rel="", repo=False, whole=False):
         try:
             items = list(os.scandir(base))
         except OSError as e:
@@ -369,10 +371,11 @@ def file_scan(folders):
         for item in items:
             n = item.name
             key = rel + "/" + n if rel else n
+            include = whole or key in selected
             if (
-                not rel
-                and n not in folders
-                and (item.is_dir(follow_symlinks=False) or "." not in folders)
+                not include
+                and key not in ancestors
+                and (rel or "." not in selected or item.is_dir(follow_symlinks=False))
             ):
                 continue
             if (
@@ -395,16 +398,19 @@ def file_scan(folders):
                     linked.append(key)
                     p = target
                 if st.st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
-                    if n.startswith(".") or p == HOME:
+                    if n.startswith(".") or p == HOME or HOME in p.parents:
                         blocked.append(key)
                         continue
                     if key not in REPOS and standalone(p):
                         blocked.append(key)
                         continue
-                    if key not in REPOS:
+                    if key not in REPOS and include:
                         dirs.append(key)
-                    walk(p, key, repo or key in REPOS)
+                    walk(p, key, repo or key in REPOS, include)
                 elif item.is_file(follow_symlinks=False):
+                    if key in ancestors or (not include and rel):
+                        blocked.append(key)
+                        continue
                     if repo and textpath(key):
                         continue
                     stamp = f"{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
@@ -434,6 +440,35 @@ def file_scan(folders):
     return dict(files=result, errors=errors, dirs=dirs, blocked=blocked, linked=linked)
 
 
+def subfolders(key):
+    if key == "." or key.split("/")[0] in REPOS:
+        return []
+    parent = path(ROOT, key)
+    if not parent.is_dir() or standalone(parent):
+        return []
+    out = []
+    ignored = {k.strip("/").casefold() for k in CONFIG.get("ignore", [])}
+    for child in parent.iterdir():
+        k = key + "/" + child.name
+        if skip(child.name) or SECRET.match(child.name) or k.casefold() in ignored:
+            continue
+        try:
+            if child.lstat().st_file_attributes & (
+                stat.FILE_ATTRIBUTE_SYSTEM | stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                continue
+            if (
+                child != HOME
+                and not child.name.startswith(".")
+                and child.is_dir()
+                and not standalone(child)
+            ):
+                out.append(k)
+        except OSError:
+            continue
+    return sorted(out, key=str.casefold)
+
+
 def folders():
     return ["."] + [
         p.name
@@ -457,6 +492,11 @@ def base_get():
 def base_put(pairs):
     with closing(sqlite3.connect(STATE / "pairs.sqlite")) as db, db:
         db.executemany("insert or replace into pairs values(?,?)", pairs.items())
+
+
+def base_remove(key):
+    with closing(sqlite3.connect(STATE / "pairs.sqlite")) as db, db:
+        db.execute("delete from pairs where k=?", (key,))
 
 
 def diff_files(desktop, laptop, base):
@@ -705,10 +745,18 @@ def private(r):
 
 def history(line=""):
     f = STATE / "history.txt"
-    if line:
-        with f.open("a", encoding="utf8") as out:
-            out.write(time.strftime("%Y-%m-%d %H:%M:%S  ") + line + "\n")
-    return f.read_text(encoding="utf8")[-25000:] if f.exists() else ""
+    try:
+        if line:
+            with f.open("a", encoding="utf8") as out:
+                out.write(time.strftime("%Y-%m-%d %H:%M:%S  ") + line + "\n")
+            return ""
+        if f.exists():
+            with f.open("rb") as src:
+                src.seek(max(0, f.stat().st_size - 100000))
+                return src.read().decode("utf8", "replace")[-25000:]
+    except OSError:
+        pass
+    return ""
 
 
 BACKUP_DAYS = 15
@@ -803,6 +851,17 @@ def lock():
         f.close()
         raise RuntimeError("已有同步任务正在运行")
     prune_backups()
+    try:
+        partial = path(STATE, "partial")
+        if partial.is_dir():
+            for f in partial.iterdir():
+                if (
+                    re.fullmatch(r"[0-9a-f]{64}\.part", f.name)
+                    and f.lstat().st_mtime < time.time() - 7 * 86400
+                ):
+                    f.unlink(missing_ok=True)
+    except (ValueError, OSError):
+        pass
     return f
 
 
@@ -815,32 +874,158 @@ def file_target(key, output):
         raise ValueError("路径被排除")
     if key.split("/")[0] in REPOS and textpath(key):
         raise ValueError("该文件应交给 Git 处理")
-    return path(ROOT, key, links=True)
+    if any(
+        key.casefold() == k.strip("/").casefold()
+        or key.casefold().startswith(k.strip("/").casefold() + "/")
+        for k in CONFIG.get("ignore", [])
+    ):
+        raise ValueError("路径被排除")
+    target = path(ROOT, key, links=True)
+    if target == HOME or HOME in target.parents:
+        raise ValueError("不能同步程序目录")
+    parts = key.split("/")
+    for i in range(1, len(parts)):
+        parent = "/".join(parts[:i])
+        if parent not in REPOS and standalone(path(ROOT, parent, links=True)):
+            raise ValueError("路径已变为独立仓库")
+    return target
 
 
 def mkdir(key):
     p = path(ROOT, key, links=True)
-    if not any(skip(n) for n in key.split("/")):
-        p.mkdir(parents=True, exist_ok=True)
+    if (
+        p == HOME
+        or HOME in p.parents
+        or any(n.startswith(".") or skip(n) or SECRET.match(n) for n in key.split("/"))
+    ):
+        raise ValueError("路径被排除")
+    p.mkdir(parents=True, exist_ok=True)
+
+
+RESUME_BYTES = 16 * 1024 * 1024
+
+
+def save_previous(key, target, old):
+    if not target.is_file() or hashfile(target) != old[0]:
+        raise ValueError("目标已修改，跳过操作")
+    at = time.time_ns()
+    folder = time.strftime("%Y%m%d-%H%M%S", time.localtime(at / 1e9)) + "-" + str(at)
+    backup = path(STATE, "backups/" + folder + "/" + key)
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(target, backup)
+    if hashfile(backup) != old[0] or hashfile(target) != old[0]:
+        raise ValueError("备份期间目标已变化")
+    return backup
+
+
+def check_absent(key):
+    if file_target(key, False).exists():
+        raise ValueError("缺失文件已重新出现，请重扫")
+    return True
+
+
+def remove_synced(key, old):
+    if not old or not key:
+        raise ValueError("缺少待删除的版本")
+    target = file_target(key, True)
+    if target.stat().st_mtime_ns != old[2]:
+        raise ValueError("待删除文件已变化，请重扫")
+    save_previous(key, target, old)
+    if file_target(key, True) != target or target.stat().st_mtime_ns != old[2]:
+        raise ValueError("文件已变化")
+    target.unlink()
+    history("已备份后删除 · " + key)
+
+
+def backup_items():
+    root = path(STATE, "backups")
+    if not root.is_dir():
+        return []
+    items = []
+    for snap in root.iterdir():
+        if (
+            not backup_created_ns(snap.name)
+            or snap.is_symlink()
+            or snap.is_junction()
+            or not snap.is_dir()
+        ):
+            continue
+        for directory, dirs, files in os.walk(snap):
+            dirs[:] = [
+                d
+                for d in dirs
+                if not (Path(directory) / d).lstat().st_file_attributes
+                & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ]
+            for name in files:
+                p = Path(directory) / name
+                if not p.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    items.append((snap.name, p.relative_to(snap).as_posix(), p.stat().st_size))
+    return sorted(items, reverse=True)
+
+
+def recovery_plan(folder, key):
+    if "/" in folder or not backup_created_ns(folder):
+        raise ValueError("无效备份")
+    src = path(STATE, "backups/" + folder + "/" + key)
+    dest = file_target(key, True)
+
+    def meta(p):
+        st = p.stat()
+        return [hashfile(p), st.st_size, st.st_mtime_ns]
+
+    return meta(src), meta(dest) if dest.exists() else None
+
+
+def recover(folder, key, expected):
+    with lock():
+        if recovery_plan(folder, key) != expected:
+            raise ValueError("文件已变化，请重新选择")
+        source = path(STATE, "backups/" + folder + "/" + key)
+        stream = Stream()
+        try:
+            stream.start(key, *expected, write=True, resume=False)
+            with source.open("rb") as inp:
+                while chunk := inp.read(2 * 1024 * 1024):
+                    stream.write(chunk)
+            stream.finish()
+        finally:
+            stream.close()
+        history("已恢复本机备份 · " + key + " · " + folder)
 
 
 class Stream:
     def __init__(self):
         self.io = None
         self.tmp = None
+        self.partial = None
 
-    def start(self, key, info, old=None, write=False, strict_time=False):
+    def start(self, key, info, old=None, write=False, strict_time=False, resume=True):
         self.strict_time = strict_time
         self.close()
         self.dst = file_target(key, write)
         self.key, self.old, self.info = key, old, info
         if write:
             self.dst.parent.mkdir(parents=True, exist_ok=True)
+            self.digest = hashlib.sha256()
+            if resume and key and info[1] >= RESUME_BYTES:
+                name = hashlib.sha256((key + "\0" + info[0]).encode()).hexdigest()
+                self.partial = path(STATE, "partial/" + name + ".part")
+                self.partial.parent.mkdir(parents=True, exist_ok=True)
+                if self.partial.exists() and self.partial.stat().st_nlink != 1:
+                    raise ValueError("续传缓存路径异常")
+                self.io = self.partial.open("a+b")
+                if self.io.tell() > info[1]:
+                    self.io.truncate(0)
+                self.io.seek(0)
+                while chunk := self.io.read(2 * 1024 * 1024):
+                    self.digest.update(chunk)
+                return self.io.tell()
             self.io = tempfile.NamedTemporaryFile(
                 dir=self.dst.parent, prefix=".twinsync-", suffix=".twinsync-part", delete=False
             )
             self.tmp = Path(self.io.name)
-            self.digest = hashlib.sha256()
+            return 0
         else:
             self.io = self.dst.open("rb")
             self.check_source()
@@ -854,6 +1039,11 @@ class Stream:
         ):
             raise ValueError("来源修改时间已变化，请重新扫描")
 
+    def seek(self, offset):
+        if not 0 <= offset <= self.info[1]:
+            raise ValueError("续传位置有误")
+        self.io.seek(offset)
+
     def read(self):
         return self.io.read(2 * 1024 * 1024)
 
@@ -865,7 +1055,18 @@ class Stream:
         n = self.io.tell()
         self.io.close()
         if n != self.info[1] or self.digest.hexdigest() != self.info[0]:
-            raise ValueError("内容校验失败，原文件未变")
+            if self.partial:
+                self.partial.unlink(missing_ok=True)
+            raise ValueError("内容校验失败，原文件未变。请重新传输")
+        if self.partial:
+            with tempfile.NamedTemporaryFile(
+                dir=self.dst.parent, prefix=".twinsync-", suffix=".twinsync-part", delete=False
+            ) as out:
+                self.tmp = Path(out.name)
+                with self.partial.open("rb") as inp:
+                    shutil.copyfileobj(inp, out, 2 * 1024 * 1024)
+            if hashfile(self.tmp) != self.info[0]:
+                raise ValueError("写入校验失败")
         if self.key is not None:
             target = file_target(self.key, True)
             if target != self.dst:
@@ -873,18 +1074,7 @@ class Stream:
             if self.old is not None:
                 if self.strict_time and target.stat().st_mtime_ns != self.old[2]:
                     raise ValueError("目标修改时间已变化，跳过覆盖，请重新扫描")
-                if not target.is_file() or hashfile(target) != self.old[0]:
-                    raise ValueError("目标已修改，跳过覆盖")
-                backup = path(
-                    STATE
-                    / "backups"
-                    / (time.strftime("%Y%m%d-%H%M%S") + "-" + str(time.time_ns())),
-                    self.key,
-                )
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, backup)
-                if hashfile(backup) != self.old[0]:
-                    raise ValueError("目标已变化")
+                save_previous(self.key, target, self.old)
         os.utime(self.tmp, ns=(self.info[2], self.info[2]))
         if self.key is not None and self.old is None:
             if self.dst.is_file() and equivalent(self.dst, self.info):
@@ -900,6 +1090,8 @@ class Stream:
                 raise ValueError("目标修改时间已变化，跳过覆盖，请重新扫描")
             os.replace(self.tmp, self.dst)
         self.tmp = None
+        if self.partial:
+            self.partial.unlink(missing_ok=True)
 
     def close(self):
         if self.io:
@@ -908,6 +1100,7 @@ class Stream:
             self.tmp.unlink(missing_ok=True)
         self.tmp = None
         self.io = None
+        self.partial = None
 
     def clear_bundle(self):
         (STATE / "send.bundle").unlink(missing_ok=True)

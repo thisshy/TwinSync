@@ -1,0 +1,631 @@
+"""Codex Desktop 26.1209 local sessions. Only offline recipients may be changed."""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+from contextlib import closing
+from pathlib import Path
+
+import core as c
+
+try:
+    from compression import zstd
+except ImportError:  # Python 3.12 and 3.13
+    from backports import zstd
+
+DAYS = 14
+STATE = "state_5.sqlite"
+HISTORY = "thread_history_1.sqlite"
+UI = ".codex-global-state.sqlite"
+H_TABLES = (
+    "thread_turns",
+    "thread_items",
+    "thread_realtime_items",
+    "thread_history_projection_state",
+)
+TABLES = ("threads", "thread_dynamic_tools", *H_TABLES)
+ASSIGN = "thread-project-assignments"
+LOOSE = "projectless-thread-ids"
+HOSTS = "thread-project-membership-host-ids"
+ORDER = "sidebar-project-thread-orders"
+PROJECTS = "local-projects"
+SETTINGS = (PROJECTS, ASSIGN, LOOSE, HOSTS, ORDER)
+
+
+def ensure(condition, why):
+    if not condition:
+        raise ValueError(why)
+
+
+def clean_path(s):
+    return Path(str(s).removeprefix("\\\\?\\"))
+
+
+def valid_id(uid):
+    return isinstance(uid, str) and bool(
+        re.fullmatch(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", uid)
+    )
+
+
+def running():
+    # Include other clients that might be writing the same SQLite stores.
+    cp = subprocess.run(
+        ["tasklist.exe", "/FO", "CSV", "/NH"],
+        capture_output=True,
+        creationflags=c.FLAGS,
+        timeout=10,
+        check=True,
+    )
+    # The current Windows package uses ChatGPT.exe for its shell and codex.exe
+    # for its helpers. The shell can outlive the last helper during shutdown.
+    rows = cp.stdout.lower().splitlines()
+    if any(row.startswith(b'"codex.exe",') for row in rows):
+        return True
+    # A separate ChatGPT installation can use the same executable name.
+    for row in rows:
+        match = re.match(rb'^"chatgpt.exe","(\d+)"', row)
+        if match and _package_shell(int(match[1])):
+            return True
+    return False
+
+
+def _package_shell(pid):
+    import ctypes
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    query = kernel.QueryFullProcessImageNameW
+    query.argtypes = (w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD))
+    kernel.OpenProcess.restype = w.HANDLE
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return True
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        length = w.DWORD(len(buf))
+        if not query(handle, 0, buf, ctypes.byref(length)):
+            return True
+        return "\\openai.codex_" in buf.value.lower()
+    finally:
+        kernel.CloseHandle(w.HANDLE(handle))
+
+
+def require_idle():
+    ensure(not running(), "接收端 Codex 尚在运行，请先退出该端应用和命令行。")
+
+
+def ro(home, name):
+    f = c.path(home, name)
+    conn = sqlite3.connect(f.as_uri() + "?mode=ro", uri=True, timeout=8)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
+def compatible(state, hist):
+    parts = []
+    for conn, tables, version in [(state, TABLES[:2], 64), (hist, H_TABLES, 10)]:
+        v = conn.execute("SELECT max(version) FROM _sqlx_migrations WHERE success=1").fetchone()[0]
+        ensure(v == version, "Codex 索引版本变动，暂不导入聊天。请先核对兼容性。")
+        for t in tables:
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(" + t + ")")]
+            ensure(cols, "缺少 Codex 索引表")
+            parts.append((t, cols))
+    return hashlib.sha256(repr(parts).encode()).hexdigest()
+
+
+def settings(db, prefix=""):
+    data = {k: [] if k == LOOSE else {} for k in SETTINGS}
+    for k, v in db.execute(
+        "SELECT key,value FROM " + prefix + "settings WHERE scope='global' AND key IN (?,?,?,?,?)",
+        SETTINGS,
+    ):
+        data[k] = json.loads(v)
+    ensure(
+        all(isinstance(data[k], list if k == LOOSE else dict) for k in SETTINGS),
+        "不支持的侧栏数据格式",
+    )
+    return data
+
+
+def identity(user, account):
+    return hashlib.sha256(f"{user}:{account}".encode()).hexdigest() if user and account else ""
+
+
+def latest_owner(state):
+    owner = state.execute(
+        "SELECT creator_user_id,creator_account_id FROM threads WHERE creator_user_id IS NOT NULL AND creator_account_id IS NOT NULL AND archived=0 ORDER BY updated_at DESC LIMIT 1"
+    ).fetchone()
+    return identity(*owner) if owner else ""
+
+
+def validate_destination(home, job):
+    require_idle()
+    with (
+        closing(ro(home, STATE)) as state,
+        closing(ro(home, HISTORY)) as hist,
+        closing(ro(home, UI)) as side,
+    ):
+        ensure(compatible(state, hist) == job["src"]["schema"], "接收端 Codex 索引结构已改变")
+        owner = job["src"]["owner"]
+        ensure(not owner or latest_owner(state) == owner, "接收端账号不匹配")
+        match(job["src"]["project"], projects(state, settings(side)))
+
+
+def projects(db, ui):
+    # Desktop uses a local sidebar UUID and a separate app-server UUID.
+    by_name = {}
+    for uid, name in db.execute("SELECT id,name FROM projects"):
+        by_name.setdefault(name.strip().casefold(), []).append(uid)
+    out = {}
+    for key, m in ui[PROJECTS].items():
+        name = m["name"].strip()
+        matches = by_name.get(name.casefold(), [])
+        out[key] = dict(
+            name=name,
+            server=matches[0] if len(matches) == 1 else None,
+            roots=m.get("rootPaths", []),
+            ambiguous=len(matches) > 1,
+        )
+    for k in out:
+        if sum(p["name"].casefold() == out[k]["name"].casefold() for p in out.values()) > 1:
+            out[k]["ambiguous"] = True
+    return out
+
+
+def membership(row, ui, project_map):
+    uid = row["id"]
+    assign = ui[ASSIGN].get(uid)
+    if assign:
+        ensure(
+            assign.get("projectKind") == "local" and ui[HOSTS].get(uid, "local") == "local",
+            "不是本地项目",
+        )
+        key = assign.get("projectId")
+        ensure(key in project_map and uid not in ui[LOOSE], "项目已移除或归属不明确")
+    elif uid in ui[LOOSE] or not row["project_id"]:
+        return ""
+    else:
+        keys = [k for k, v in project_map.items() if v["server"] == row["project_id"]]
+        ensure(len(keys) == 1, "原项目已不存在")
+        key = keys[0]
+    ensure(not project_map[key]["ambiguous"], "同名项目无法区分")
+    return project_map[key]["name"]
+
+
+def match(name, mapping):
+    if not name:
+        return None
+    keys = [k for k, v in mapping.items() if v["name"].casefold() == name.casefold()]
+    ensure(len(keys) == 1 and not mapping[keys[0]]["ambiguous"], "接收端缺少同名项目或项目重名")
+    return keys[0]
+
+
+def assign_project(conn, ui, uid, key):
+    ui[ASSIGN].pop(uid, None)
+    ui[HOSTS].pop(uid, None)
+    ui[LOOSE] = [i for i in ui[LOOSE] if i != uid]
+    for entry in ui[ORDER].values():
+        if isinstance(entry, dict) and uid in entry.get("threadIds", []):
+            entry["threadIds"] = [i for i in entry["threadIds"] if i != uid]
+    if key:
+        ui[ASSIGN][uid] = {"projectKind": "local", "projectId": key}
+        ui[HOSTS][uid] = "local"
+        ui[ORDER].setdefault(key, {}).setdefault("threadIds", []).insert(0, uid)
+    else:
+        ui[LOOSE].append(uid)
+    for k in (ASSIGN, LOOSE, HOSTS, ORDER):
+        conn.execute(
+            "INSERT INTO sidebar.settings(scope,key,value) VALUES('global',?,?) ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value",
+            (k, json.dumps(ui[k], ensure_ascii=False, separators=(",", ":"))),
+        )
+
+
+def file_for(home, row):
+    p = clean_path(row["rollout_path"])
+    ensure(p.is_relative_to(home / "sessions") and valid_id(row["id"]), "会话不在本机活动目录")
+    key = p.relative_to(home).as_posix()
+    ensure(
+        key.endswith(row["id"] + ".jsonl") or key.endswith(row["id"] + ".jsonl.zst"),
+        "会话文件名与 ID 不符",
+    )
+    files = [c.path(home, k) for k in (key.removesuffix(".zst"), key.removesuffix(".zst") + ".zst")]
+    found = [f for f in files if f.is_file()]
+    ensure(len(found) == 1, "会话文件缺失或存在多个版本")
+    return found[0]
+
+
+def open_log(f):
+    return zstd.open(f, "rb") if f.suffix == ".zst" else f.open("rb")
+
+
+def eligible(row, cutoff):
+    return (
+        not row["archived"]
+        and row["archived_at"] is None
+        and row["updated_at"] >= cutoff
+        and row["source"] in ("cli", "vscode", "appServer")
+        and row["thread_source"] in (None, "user")
+        and not row["attached_thread_parent_id"]
+        and not row["agent_role"]
+        and not row["agent_path"]
+    )
+
+
+def describe(home, row, hist, ui, pm, now):
+    uid = row["id"]
+    name = ((row["name"] or row["title"] or "").strip() or "未命名对话").splitlines()[0][:140]
+    result = dict(title=name, date=row["updated_at"], project="", reason="", count=0)
+    try:
+        result["project"] = membership(row, ui, pm)
+        ensure(row["history_mode"] == "paginated", "当前会话格式不支持")
+        turns = hist.execute(
+            "SELECT status FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC",
+            (uid,),
+        ).fetchall()
+        result["count"] = len(turns)
+        ensure(
+            turns and turns[0][0] in ("completed", "interrupted", "failed"),
+            "对话正在进行或索引未完成",
+        )
+        ensure(now - row["updated_at"] >= 120, "刚刚更新，静置两分钟后再试")
+        file = file_for(home, row)
+        st = file.stat()
+        with open_log(file) as stream:
+            first = json.loads(stream.readline(4 * 1024 * 1024))["payload"]
+        ensure(first.get("id") == uid, "会话内容与 ID 不符")
+        ensure(not first.get("history_base"), "依赖其他对话的分支暂不单独迁移")
+        result.update(
+            stamp=[row["updated_at_ms"], st.st_size, st.st_mtime_ns],
+            bytes=st.st_size,
+            owner=identity(row["creator_user_id"], row["creator_account_id"]),
+        )
+    except (OSError, ValueError, KeyError, zstd.ZstdError) as exc:
+        result["reason"] = str(exc)[:160]
+    return result
+
+
+def catalog(home, now):
+    with (
+        closing(ro(home, STATE)) as state,
+        closing(ro(home, HISTORY)) as hist,
+        closing(ro(home, UI)) as side,
+    ):
+        schema = compatible(state, hist)
+        ui = settings(side)
+        pm = projects(state, ui)
+        ids = [r[0] for r in state.execute("SELECT id FROM threads")]
+        rows = {}
+        cutoff = now - DAYS * 86400
+        for row in state.execute(
+            """SELECT * FROM threads WHERE archived=0 AND archived_at IS NULL
+             AND updated_at>=? AND NOT EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=threads.id)
+             ORDER BY updated_at DESC""",
+            (cutoff,),
+        ):
+            if eligible(row, cutoff):
+                rows[row["id"]] = dict(describe(home, row, hist, ui, pm, now), schema=schema)
+        return dict(rows=rows, ids=ids, projects=pm, schema=schema, owner=latest_owner(state))
+
+
+def single(home, uid, expected):
+    with (
+        closing(ro(home, STATE)) as db,
+        closing(ro(home, HISTORY)) as hist,
+        closing(ro(home, UI)) as side,
+    ):
+        row = db.execute("SELECT * FROM threads WHERE id=?", (uid,)).fetchone()
+        if not expected:
+            ensure(not row, "目标已存在同 ID 对话，需重新扫描")
+            return
+        now = int(time.time())
+        ensure(row and eligible(row, now - DAYS * 86400), "对话已归档、过期或移除")
+        ui = settings(side)
+        meta = dict(
+            describe(home, row, hist, ui, projects(db, ui), now), schema=compatible(db, hist)
+        )
+        ensure(meta == expected and not meta["reason"], "扫描后对话或项目已变化，请重新扫描")
+        return file_for(home, row)
+
+
+def remap(line, old, new):
+    if old == new or old not in line:
+        return line
+    # Equal-length identifiers retain byte offsets. Never replace message text.
+    for field in (b"thread_id", b"session_id", b"id"):
+        if field == b"id" and b'"type":"session_meta"' not in line:
+            continue
+        start = b'"' + field + b'":"'
+        line = line.replace(start + old + b'"', start + new + b'"')
+    return line
+
+
+def log_blocks(file, src, dst):
+    with open_log(file) as inp:
+        if src == dst:
+            while data := inp.read(1024 * 1024):
+                yield data
+        else:
+            import io
+
+            a, b = src.encode(), dst.encode()
+            with io.BufferedReader(inp) as buf:
+                for line in buf:
+                    yield remap(line, a, b)
+
+
+def probe(home, uid, expected, canonical, limit=None):
+    f = single(home, uid, expected)
+    ensure(f and valid_id(canonical), "无效对话")
+    n = 0
+    sha = hashlib.sha256()
+    for chunk in log_blocks(f, uid, canonical):
+        if limit is not None:
+            chunk = chunk[: limit - n]
+        n += len(chunk)
+        sha.update(chunk)
+        if n == limit:
+            break
+    return [n, sha.hexdigest()]
+
+
+def data_rows(home, uid):
+    with closing(ro(home, STATE)) as state, closing(ro(home, HISTORY)) as hist:
+        state.execute("BEGIN")
+        hist.execute("BEGIN")
+        data = {}
+        for table in TABLES:
+            key = "id" if table == "threads" else "thread_id"
+            db = hist if table in H_TABLES else state
+            data[table] = [
+                dict(r) for r in db.execute(f"SELECT * FROM {table} WHERE {key}=?", (uid,))
+            ]
+        return data
+
+
+def export_chat(home, job, z):
+    uid, dst = job["src_id"], job["dest_id"]
+    f = single(home, uid, job["src"])
+    ensure(valid_id(dst), "无效对话编号")
+    prefix = job.get("offset", 0)
+    rows = data_rows(home, uid)
+    ensure(
+        len(rows["threads"]) == 1 and rows["thread_turns"] and rows["thread_items"],
+        "对话索引不完整",
+    )
+    # Never export machine-specific runtime paths or activate remote tools.
+    h = rows["threads"][0]
+    h["rollout_path"] = ""
+    h["cwd"] = str(clean_path(h["cwd"])).replace(str(Path.home()), "%USERPROFILE%")
+    for t, records in rows.items():
+        for r in records:
+            r["id" if t == "threads" else "thread_id"] = dst
+    sha = hashlib.sha256()
+    n = 0
+    with z.open("history", "w", force_zip64=True) as out:
+        for chunk in log_blocks(f, uid, dst):
+            sha.update(chunk)
+            if n + len(chunk) > prefix:
+                out.write(chunk[max(0, prefix - n) :])
+            n += len(chunk)
+    ensure(n > prefix, "会话没有新增内容")
+    z.writestr(
+        "metadata",
+        json.dumps(
+            dict(hash=sha.hexdigest(), size=n, rows=rows), separators=(",", ":"), ensure_ascii=False
+        ),
+    )
+    single(home, uid, job["src"])
+
+
+def local_cwd(root, uid, h, project):
+    # Only map the active workspace. Keep absolute references in old messages unchanged.
+    if project and project["roots"]:
+        chosen = clean_path(project["roots"][0])
+        ensure(chosen.is_dir(), "本机项目目录不存在")
+        return str(chosen)
+    original = h["cwd"].replace("%USERPROFILE%", str(Path.home()))
+    p = clean_path(original)
+    if p.is_absolute() and not p.drive.startswith("\\") and p.is_dir():
+        return str(p)
+    import tomllib
+
+    base = Path.home() / "Documents" / "Codex"
+    try:
+        cfg = tomllib.loads((root / "config.toml").read_text(encoding="utf-8-sig"))
+        folder = cfg.get("projectlessWorkspaceRoot") or cfg.get("desktop", {}).get(
+            "projectlessWorkspaceRoot"
+        )
+        if folder and Path(folder).is_absolute() and not Path(folder).drive.startswith("\\"):
+            base = Path(folder)
+    except (OSError, ValueError):
+        pass
+    target = c.path(base, "TwinSync/" + uid)
+    target.mkdir(parents=True, exist_ok=True)
+    return str(target)
+
+
+def connect_target(home):
+    db = sqlite3.connect(c.path(home, STATE).as_uri() + "?mode=rw", uri=True, timeout=4)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    for file, key in [(HISTORY, "history"), (UI, "sidebar")]:
+        db.execute("ATTACH DATABASE ? AS " + key, (c.path(home, file).as_uri() + "?mode=rw",))
+    return db
+
+
+def add_row(db, table, entry):
+    prefix = "history." if table in H_TABLES else "main."
+    cols = [r[1] for r in db.execute("PRAGMA " + prefix + "table_info(" + table + ")")]
+    ensure(set(entry) == set(cols), "数据库列不一致")
+    db.execute(
+        "INSERT INTO " + prefix + table + " VALUES (" + ",".join("?" for _ in cols) + ")",
+        [entry[k] for k in cols],
+    )
+
+
+def import_chat(home, job, z):
+    uid = job["dest_id"]
+    ensure(valid_id(uid), "无效对话编号")
+    f = single(home, uid, job["dst"])
+    meta = json.loads(z.read("metadata"))
+    data = meta["rows"]
+    h = data["threads"][0]
+    ensure(
+        identity(h["creator_user_id"], h["creator_account_id"]) == job["src"]["owner"],
+        "对话账号有变化",
+    )
+    ensure(
+        h["id"] == uid
+        and eligible(h, int(time.time()) - DAYS * 86400)
+        and len(data["threads"]) == 1,
+        "只允许导入最近两周的主对话",
+    )
+    for table in TABLES[1:]:
+        ensure(all(r["thread_id"] == uid for r in data[table]), "会话索引混入其他对话")
+    turns = data["thread_turns"]
+    ensure(len(turns) == job["src"]["count"] and turns and data["thread_items"], "会话索引不完整")
+    ensure(
+        max(turns, key=lambda r: r["rollout_ordinal"])["status"]
+        in ("completed", "interrupted", "failed"),
+        "对话尚未结束",
+    )
+    offset = job.get("offset", 0)
+    ensure(bool(f) == bool(offset), "不能覆盖非增量对话")
+    if not f:
+        stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime(h["created_at"]))
+        rel = (
+            "sessions/" + stamp[:10].replace("-", "/") + "/rollout-" + stamp + "-" + uid + ".jsonl"
+        )
+        f = c.path(home, rel)
+        ensure(not f.exists() and not Path(str(f) + ".zst").exists(), "同名会话文件已存在")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=f.parent, prefix=".twinsync-") as tmp:
+        new = Path(tmp) / "new"
+        n = 0
+        sha = hashlib.sha256()
+        with new.open("wb") as of:
+            if offset:
+                with open_log(f) as old:
+                    while chunk := old.read(1024 * 1024):
+                        sha.update(chunk)
+                        of.write(chunk)
+                        n += len(chunk)
+                ensure(n == offset and sha.hexdigest() == job["prefix"], "原对话已变化，不覆盖")
+            with z.open("history") as src:
+                while chunk := src.read(1024 * 1024):
+                    sha.update(chunk)
+                    of.write(chunk)
+                    n += len(chunk)
+        ensure(n == meta["size"] and sha.hexdigest() == meta["hash"], "对话校验失败")
+        with new.open("rb") as test:
+            head = json.loads(test.readline(4 * 1024 * 1024))["payload"]
+        ensure(
+            head.get("id") == uid and not head.get("history_base"), "对话 ID 不一致或依赖其他历史"
+        )
+        if f.suffix == ".zst":
+            with new.open("rb") as inp, zstd.open(Path(tmp) / "compressed", "wb") as out:
+                shutil.copyfileobj(inp, out)
+            new = Path(tmp) / "compressed"
+        single(home, uid, job["dst"])
+        require_idle()
+        with closing(connect_target(home)) as conn:
+            before = Path(tmp) / "old"
+            swapped = False
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                ui = settings(conn, "sidebar.")
+                pm = projects(conn, ui)
+                key = match(job["src"]["project"], pm)
+                old = conn.execute("SELECT * FROM threads WHERE id=?", (uid,)).fetchone()
+                ensure(bool(old) == bool(offset), "目标对话已变化")
+                if old:
+                    ensure(
+                        eligible(old, int(time.time()) - DAYS * 86400)
+                        and old["updated_at_ms"] == job["dst"]["stamp"][0],
+                        "目标对话已变化",
+                    )
+                    ensure(membership(old, ui, pm) == job["dst"]["project"], "目标项目已变化")
+                    old_turns = {
+                        t[0]
+                        for t in conn.execute(
+                            "SELECT turn_id FROM history.thread_turns WHERE thread_id=?", (uid,)
+                        )
+                    }
+                    ensure(old_turns <= {t["turn_id"] for t in turns}, "对话发生分叉")
+                    for col in (
+                        "cwd",
+                        "name",
+                        "is_pinned",
+                        "thread_section_id",
+                        "section_position",
+                        "section_entered_at_ms",
+                        "creator_user_id",
+                        "creator_account_id",
+                    ):
+                        h[col] = old[col]
+                else:
+                    h.update(
+                        cwd=local_cwd(home, uid, h, pm.get(key)),
+                        thread_section_id=None,
+                        section_position=None,
+                        section_entered_at_ms=None,
+                        is_pinned=0,
+                    )
+                    if job.get("branch"):
+                        h["name"] = job["src"]["title"] + "（" + job["branch"] + "）"
+                h["project_id"] = pm[key]["server"] if key else None
+                h["rollout_path"] = str(f).removesuffix(".zst")
+                if old:
+                    cols = [
+                        r[1] for r in conn.execute("PRAGMA table_info(threads)") if r[1] != "id"
+                    ]
+                    ensure(set(cols) == set(h) - {"id"}, "聊天表结构不匹配")
+                    conn.execute(
+                        "UPDATE threads SET "
+                        + ",".join('"' + k + '"=?' for k in cols)
+                        + " WHERE id=?",
+                        [h[k] for k in cols] + [uid],
+                    )
+                    for t in TABLES[1:]:
+                        conn.execute(
+                            "DELETE FROM "
+                            + ("history." if t in H_TABLES else "main.")
+                            + t
+                            + " WHERE thread_id=?",
+                            (uid,),
+                        )
+                else:
+                    add_row(conn, "threads", h)
+                for t in TABLES[1:]:
+                    for r in data[t]:
+                        add_row(conn, t, r)
+                if not old:
+                    assign_project(conn, ui, uid, key)
+                ensure(
+                    membership(h, settings(conn, "sidebar."), pm).casefold()
+                    == job["src"]["project"].casefold(),
+                    "侧栏项目核对失败",
+                )
+                require_idle()
+                if old:
+                    os.replace(f, before)
+                try:
+                    new.rename(f)
+                    swapped = True
+                    conn.commit()
+                except Exception:
+                    if swapped:
+                        f.unlink(missing_ok=True)
+                    if before.exists():
+                        os.replace(before, f)
+                    raise
+            except Exception:
+                conn.rollback()
+                raise

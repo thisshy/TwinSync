@@ -5,11 +5,15 @@ import threading
 from pathlib import Path
 
 import core as c
-from worker import OPS, VERSION
+from worker import OPS, VERSION, Store
 
 
 class Local(c.Stream):
     def __getattr__(self, name):
+        if name.startswith("cx_"):
+            if "_store" not in self.__dict__:
+                self._store = Store()
+            return getattr(self._store, name)
         return OPS[name]
 
 
@@ -83,7 +87,7 @@ class Remote:
 
     def call(self, name, *args):
         chunk = b""
-        if name == "write":
+        if name in ("write", "cx_push"):
             chunk = args[0]
             args = []
         self.p.stdin.write(
@@ -99,7 +103,7 @@ class Remote:
         val, size = json.loads(line)
         if isinstance(val, dict) and "error" in val and len(val) == 1:
             raise RuntimeError(val["error"])
-        if name == "read":
+        if name in ("read", "cx_pull"):
             return self.p.stdout.read(size)
         return val
 
@@ -117,17 +121,23 @@ class Remote:
             self.p.stderr.close()
 
 
-def copy(a, b, key, info, old=None, to_key=None, strict_time=False):
+def copy(a, b, key, info, old=None, to_key=None, strict_time=False, progress=None):
     try:
         a.start(key, info, None, False, strict_time)
-        b.start(key if to_key is None else to_key, info, old, True, strict_time)
-        remaining = info[1]
+        offset = b.start(key if to_key is None else to_key, info, old, True, strict_time) or 0
+        if offset:
+            a.seek(offset)
+            if progress:
+                progress(offset, 0)
+        remaining = info[1] - offset
         while remaining:
             chunk = a.read()
-            if not chunk:
-                raise ValueError("文件传输不完整")
+            if not chunk or len(chunk) > remaining:
+                raise ValueError("文件传输不完整，来源可能已变化")
             b.write(chunk)
             remaining -= len(chunk)
+            if progress:
+                progress(info[1] - remaining, len(chunk))
         if strict_time:
             a.check_source()
         b.finish()

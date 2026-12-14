@@ -1,8 +1,9 @@
-import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import core as c
+import journal
+import network_info
 from link import Local, Remote, copy
 
 LABEL = {"desktop": "台式机", "laptop": "笔记本"}
@@ -15,11 +16,11 @@ def size(n):
         n /= 1024
 
 
-def transfer(a, b, r, head, bases):
+def transfer(a, b, r, head, bases, send=None):
     meta = a.bundle_out(r, bases)
     if meta:
         try:
-            copy(a, b, None, meta)
+            copy(a, b, None, meta, progress=network_info.progress_callback(send, meta[1]))
         finally:
             a.clear_bundle()
         b.bundle_in(r, head)
@@ -62,6 +63,8 @@ def filter_blocked(scans):
 class Session:
     def __init__(self, note):
         self.note = note
+        self.progress = None
+        self.route = ""
         self.nodes = {c.SIDE: Local()}
         self.errors = []
 
@@ -69,20 +72,14 @@ class Session:
         self.guard = c.lock()
         self.note("连接" + LABEL[c.OTHER] + " · Tailscale")
         try:
-            try:
-                subprocess.run(
-                    ["tailscale", "ping", "--c", "2", "--timeout", "3s", c.CONFIG["peer"]],
-                    capture_output=True,
-                    timeout=8,
-                    creationflags=c.FLAGS,
-                )
-            except Exception:
-                pass
+            self.route = network_info.probe()
             try:
                 self.nodes[c.OTHER] = Remote()
             except ConnectionError:
                 time.sleep(1)
                 self.nodes[c.OTHER] = Remote()
+            if not self.route:
+                self.route = network_info.probe()
         except RuntimeError:
             self.guard.close()
             raise
@@ -116,9 +113,18 @@ class Session:
         folders = set().union(*(node.folders() for node in nodes.values()))
         plan["folders"] = sorted(folders)
         if selection:
-            folders &= set(selection)
+            folders = {
+                key
+                for key in selection
+                if key.split("/")[0] in folders
+                and ("/" not in key or key.split("/")[0] not in c.REPOS)
+            }
+            for key in set(selection) - folders:
+                plan["errors"].append("目录已不可用 · " + key)
         if mode != "files":
             repos = [r for r in c.REPOS if r in folders]
+            if mode == "git" and not repos:
+                plan["errors"].append("当前范围内没有 Git 仓库，请更改目录或同步模式。")
 
             def fetch(r):
                 try:
@@ -155,6 +161,10 @@ class Session:
                 jobs = {side: pool.submit(n.file_scan, list(folders)) for side, n in nodes.items()}
                 scans = {side: j.result() for side, j in jobs.items()}
             plan["blocked"] = filter_blocked(scans)
+            plan["tree"] = sorted(set().union(*(v["dirs"] for v in scans.values())))
+            for key in folders:
+                if "/" in key and key not in plan["tree"]:
+                    plan["errors"].append("目录已不可用 · " + key)
             plan["linked"] = sorted(set().union(*(v["linked"] for v in scans.values())))
             for s, v in scans.items():
                 plan["files"][s] = v["files"]
@@ -212,7 +222,7 @@ class Session:
             peer = self.nodes[other]
             peerhead = heads[other]
             if not hub.is_ancestor(r, peerhead):
-                transfer(peer, hub, r, peerhead, [original, row[other]["ref"], ref])
+                transfer(peer, hub, r, peerhead, [original, row[other]["ref"], ref], self.progress)
                 head = hub.combine(r, peerhead)
         # Add a single common block only after the two source trees have merged.
         remaining = hub.repo_info(r)["changes"]
@@ -224,13 +234,17 @@ class Session:
         hub.push(r, ref, list(keys))
         if other:
             if peerhead != head:
-                transfer(hub, peer, r, head, [peerhead])
+                transfer(hub, peer, r, head, [peerhead], self.progress)
                 peer.combine(r, head, True)
             if row[other]["ref"] != head:
                 peer.track_ref(r, row[other]["ref"], head)
         return head[:8]
 
     def resolve(self, plan, choices):
+        with journal.run("冲突与删除", self) as log:
+            return self._resolve(plan, choices, log)
+
+    def _resolve(self, plan, choices, log):
         if not choices:
             raise ValueError("请先选择处理方式")
         if len(self.nodes) != 2:
@@ -242,6 +256,14 @@ class Session:
         failed = []
         result = []
         for key, method in choices.items():
+            if key in plan["deleted"]:
+                sides = [s for s in files if key in files[s]]
+                if len(sides) != 1 or method not in ("restore", "remove"):
+                    raise ValueError("删除选择已变化")
+                info = files[sides[0]][key]
+                if plan["base"].get(key) not in (info[0], c.comparable(info)):
+                    raise ValueError("文件版本不匹配")
+                continue
             if key not in plan["conf"] or method not in ("desktop", "laptop", "both", "latest"):
                 raise ValueError("选择与本次扫描不一致")
             if method == "latest":
@@ -252,23 +274,53 @@ class Session:
                 raise ValueError("所选来源已缺失")
         for i, (key, method) in enumerate(choices.items(), 1):
             self.note(f"处理冲突 {i}/{len(choices)} · {key}")
+            action = {
+                "restore": "恢复文件",
+                "remove": "备份并删除",
+                "both": "保留两份",
+                "latest": "按修改时间",
+            }.get(method, "解决冲突")
+            direction = ""
             try:
                 updates = {}
-                if method == "both":
+                if method in ("restore", "remove"):
+                    src = next(s for s in files if key in files[s])
+                    dst = "laptop" if src == "desktop" else "desktop"
+                    direction = LABEL[src] if method == "remove" else journal.TO[src]
+                    self.nodes[dst].check_absent(key)
+                    if method == "remove":
+                        self.nodes[src].remove_synced(key, files[src][key])
+                        db.base_remove(key)
+                        result.append("✓ 已备份并删除 · " + LABEL[src] + " · " + key)
+                        log.add(action, key, direction)
+                        journal.legacy(result[-1])
+                        continue
+                elif method == "both":
                     # Save the laptop version in both places before changing its original.
                     info = files["laptop"][key]
                     alias = copy_name(key, info)
+                    direction = journal.TO["laptop"]
                     self.nodes["laptop"].duplicate(key, alias, info)
-                    copy(self.nodes["laptop"], self.nodes["desktop"], key, info, to_key=alias)
+                    copy(
+                        self.nodes["laptop"],
+                        self.nodes["desktop"],
+                        key,
+                        info,
+                        to_key=alias,
+                        progress=network_info.progress_callback(self.progress, info[1]),
+                    )
+                    log.add("保存副本", alias, direction)
                     updates[alias] = c.comparable(info)
                     src = "desktop"
                 elif method == "latest":
                     src = latest_source(files, key)
                     if not src:
+                        log.add(action, key, "", "保留")
                         continue
                 else:
                     src = method
                 dst = "laptop" if src == "desktop" else "desktop"
+                direction = journal.TO[src]
                 info = files[src][key]
                 copy(
                     self.nodes[src],
@@ -277,25 +329,35 @@ class Session:
                     info,
                     files[dst].get(key),
                     strict_time=method == "latest",
+                    progress=network_info.progress_callback(self.progress, info[1]),
                 )
                 updates[key] = c.comparable(info)
                 db.base_put(updates)
                 label = "保留两份" if method == "both" else "采用" + LABEL[src]
+                if method == "restore":
+                    label = "恢复至" + LABEL[dst]
                 if method == "latest":
                     label = "按修改时间 · " + LABEL[src] + " → " + LABEL[dst]
                 result.append("✓ " + label + " · " + key)
-                c.history(result[-1])
-            except (ConnectionError, BrokenPipeError):
-                raise
+                log.add(action, key, direction)
+                journal.legacy(result[-1])
             except Exception as e:
+                log.add(action, key, direction, "失败")
+                if isinstance(e, ConnectionError):
+                    raise
                 failed.append(key + " · " + str(e))
-                c.history("冲突未处理 · " + failed[-1])
+                journal.legacy("冲突未处理 · " + failed[-1])
         result.append(
-            f"已处理 {len(result)} 项 · 其余冲突保留 {len(plan['conf']) - len(result)} 项"
+            f"已处理 {len(result)} 项 · 其余保留 {len(plan['conf']) + len(plan['deleted']) - len(result)} 项"
         )
         return result, failed
 
     def apply(self, plan, allow_git):
+        title = {"git": "Git 同步", "files": "文件同步"}.get(plan.get("mode"), "桌面同步")
+        with journal.run(title, self) as log:
+            return self._apply(plan, allow_git, log)
+
+    def _apply(self, plan, allow_git, log):
         if set(plan["git"]) and allow_git and plan["online"] != (len(self.nodes) == 2):
             raise ValueError("连接状态已变化，请重扫")
         if plan["files"] and len(self.nodes) != 2:
@@ -310,51 +372,82 @@ class Session:
                 try:
                     h = self.git_sync(r, row)
                     result.append("✓ " + r + " · " + h)
+                    log.git(r, row, h)
                 except Exception as e:
                     failed.append(r + " · " + str(e))
                     skipped.add(r)
-                c.history((result[-1] if r not in skipped else failed[-1]))
+                    log.git(r, row)
+                journal.legacy(result[-1] if r not in skipped else failed[-1])
         if plan["files"]:
             db = self.nodes["desktop"]
             if db.base_get() != plan["base"]:
                 raise ValueError("同步记录已改变，请重扫")
             files = plan["files"]
             db.base_put(plan["equal"])
+            for key in plan["conf"]:
+                log.add("文件冲突", key, "", "保留")
+            for key in plan["deleted"]:
+                log.add("单边删除", key, "", "保留")
             for key, side in plan["dirs"]:
                 if key.split("/")[0] in skipped:
+                    log.add("创建目录", key, journal.FROM[side], "跳过")
                     continue
                 try:
                     self.nodes[side].mkdir(key)
+                    log.add("创建目录", key, journal.FROM[side])
                 except Exception as e:
                     failed.append(key + " · " + str(e))
+                    log.add("创建目录", key, journal.FROM[side], "失败")
             done = {}
+            total = sum(files[s][k][1] for k, s in plan["ops"])
+            finished = 0
+            rate = network_info.Rate()
+
+            def progress(position, delta):
+                if self.progress:
+                    self.progress(finished + position, total, rate.add(delta))
+
             try:
                 for i, (key, side) in enumerate(plan["ops"]):
                     if key.split("/")[0] in skipped:
+                        log.add("文件复制", key, journal.TO[side], "跳过")
                         continue
                     dst = "laptop" if side == "desktop" else "desktop"
                     info = files[side][key]
                     self.note(f"传输 {i + 1}/{len(plan['ops'])} · {key}")
                     try:
-                        copy(self.nodes[side], self.nodes[dst], key, info, files[dst].get(key))
+                        copy(
+                            self.nodes[side],
+                            self.nodes[dst],
+                            key,
+                            info,
+                            files[dst].get(key),
+                            progress=progress,
+                        )
                         done[key] = c.comparable(info)
                         ok += 1
                         if len(done) >= 40:
                             db.base_put(done)
                             done.clear()
-                    except (BrokenPipeError, ConnectionError):
-                        raise
+                        log.add("文件复制", key, journal.TO[side])
                     except Exception as e:
+                        log.add("文件复制", key, journal.TO[side], "失败")
+                        if isinstance(e, ConnectionError):
+                            raise
                         failed.append(key + " · " + str(e))
+                    finally:
+                        finished += info[1]
             finally:
                 if done:
                     db.base_put(done)
         result.append(
             f"文件传输 {ok} 项 · 冲突保留 {len(plan['conf'])} 项 · 单边删除保留 {len(plan['deleted'])} 项"
         )
-        c.history(result[-1])
+        journal.legacy(result[-1])
         for e in failed:
-            c.history("未完成 · " + e)
+            journal.legacy("未完成 · " + e)
+        if failed:
+            log.fail()
         if skipped:
             failed.append("出错仓库内的文件传输也已跳过，可单独选择「仅文件」")
         return result, failed
