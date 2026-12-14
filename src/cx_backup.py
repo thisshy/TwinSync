@@ -10,7 +10,7 @@ import stat
 import tempfile
 import time
 import zipfile
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 import core as c
@@ -294,7 +294,7 @@ def restore_chats(home, root, undo, pairs):
     for name in DATABASES:
         cs.save_sqlite(home, name, undo / name)
     stage = {}
-    with tempfile.TemporaryDirectory(dir=home, prefix=".twinsync-restore-") as tmp:
+    with ExitStack() as stack:
         for uid, (before, after) in pairs.items():
             original, source, rows, _ = chat_snapshot(home, uid, root)
             live, target, _, _ = chat_snapshot(home, uid)
@@ -303,7 +303,8 @@ def restore_chats(home, root, undo, pairs):
             saved.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, saved)
             ensure(chat_snapshot(home, uid, undo)[0] == after, "恢复前聊天备份校验失败")
-            staged = Path(tmp) / uid
+            # Each rollout must inherit from its own sessions/year/month/day directory.
+            staged = stack.enter_context(c.staging_dir(target.parent)) / "new"
             shutil.copy2(source, staged)
             ensure(
                 c.hashfile(staged) == c.hashfile(source)
@@ -344,7 +345,7 @@ def restore_chats(home, root, undo, pairs):
                             ch.add_row(db, t, row)
                 ch.require_idle()
                 for uid, (_, target, staged) in stage.items():
-                    previous = Path(tmp) / (uid + ".old")
+                    previous = staged.with_name("old")
                     ensure(
                         c.hashfile(target) == c.hashfile(undo / target.relative_to(home)),
                         "聊天文件发生变化",

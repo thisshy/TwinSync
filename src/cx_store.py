@@ -190,8 +190,7 @@ def import_memory(home, job, z, backup):
     expected = job["src"]
     ensure(memory_manifest(home) == job["dst"], "接收端记忆已发生变化")
     ensure(set(z.namelist()) == set(expected) and all(n in expected for n in DBS), "无效记忆快照")
-    with tempfile.TemporaryDirectory(dir=home, prefix=".twinsync-memory-") as tmp:
-        staging = Path(tmp)
+    with c.staging_dir(home) as staging:
         for k in expected:
             if k not in DBS:
                 names = k.split("/")

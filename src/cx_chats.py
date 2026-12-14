@@ -7,7 +7,6 @@ import re
 import shutil
 import sqlite3
 import subprocess
-import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
@@ -546,8 +545,8 @@ def import_chat(home, job, z):
         f = c.path(home, rel)
         ensure(not f.exists() and not Path(str(f) + ".zst").exists(), "同名会话文件已存在")
     f.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=f.parent, prefix=".twinsync-") as tmp:
-        new = Path(tmp) / "new"
+    with c.staging_dir(f.parent) as tmp:
+        new = tmp / "new"
         n = 0
         sha = hashlib.sha256()
         with new.open("wb") as of:
@@ -570,13 +569,13 @@ def import_chat(home, job, z):
             head.get("id") == uid and not head.get("history_base"), "对话 ID 不一致或依赖其他历史"
         )
         if f.suffix == ".zst":
-            with new.open("rb") as inp, zstd.open(Path(tmp) / "compressed", "wb") as out:
+            with new.open("rb") as inp, zstd.open(tmp / "compressed", "wb") as out:
                 shutil.copyfileobj(inp, out)
-            new = Path(tmp) / "compressed"
+            new = tmp / "compressed"
         single(home, uid, job["dst"])
         require_idle()
         with closing(connect_target(home)) as conn:
-            before = Path(tmp) / "old"
+            before = tmp / "old"
             swapped = False
             try:
                 conn.execute("BEGIN IMMEDIATE")

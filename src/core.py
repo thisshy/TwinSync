@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from settings import read_config
@@ -542,6 +542,26 @@ def is_ancestor(r, old, new="HEAD"):
         return False
 
 
+@contextmanager
+def staging_dir(parent):
+    """Stage publishable files with the destination's normal Windows inheritance.
+
+    tempfile.mkdtemp uses mode 0700. After a same-volume rename, its restricted
+    ACL can leave files created by the elevated SSH worker unreadable to Codex.
+    """
+    import uuid
+
+    parent = Path(parent).resolve(strict=True)
+    stage = parent / (".twinsync-" + uuid.uuid4().hex)
+    stage.mkdir()  # Atomic, no exist_ok. Inherit the parent ACL like a regular file.
+    try:
+        yield stage
+    finally:
+        if stage.is_symlink() or stage.is_junction() or stage.resolve(strict=True) != stage:
+            raise ValueError("临时目录指向其他位置，已停止清理")
+        shutil.rmtree(stage, onexc=_retry_readonly_file)
+
+
 def ensure_repo(r):
     root = check(r)
     if root.exists():
@@ -554,8 +574,8 @@ def ensure_repo(r):
         if CONFIG.get("clone_protocol") == "https"
         else "git@" + url.replace("/", ":", 1)
     ) + ".git"
-    with tempfile.TemporaryDirectory(dir=ROOT, prefix=".twinsync-") as tmp:
-        clone = Path(tmp) / "repo"
+    with staging_dir(ROOT) as tmp:
+        clone = tmp / "repo"
         command(
             ROOT,
             ["git", "clone", "--branch", "main", "--single-branch", "--", url, str(clone)],
@@ -810,7 +830,7 @@ def prune_codex_backups(state):
     return issues
 
 
-def _retry_readonly_snapshot_file(fn, path, error):
+def _retry_readonly_file(fn, path, error):
     # A copied file may inherit the Windows read-only attribute.
     if not isinstance(error, PermissionError) or fn not in (os.remove, os.unlink):
         raise error
@@ -873,7 +893,7 @@ def _prune_snapshots(root, days, now_ns, report):
             if item.resolve(strict=True) != target:
                 continue
             if root.name in CODEX_BACKUP_DIRS:
-                shutil.rmtree(target, onexc=_retry_readonly_snapshot_file)
+                shutil.rmtree(target, onexc=_retry_readonly_file)
             else:
                 shutil.rmtree(target)
             removed += 1

@@ -6,7 +6,7 @@ from core import Stream
 from cx_launch import reopen_codex
 from cx_store import Store
 
-VERSION = "2.2.3"
+VERSION = "2.2.4"
 OPS = {
     fn.__name__: fn
     for fn in (
