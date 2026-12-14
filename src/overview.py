@@ -122,6 +122,8 @@ class Overview(QWidget):
                 if states
                 else "本次范围不含 Git 仓库。"
             )
+        if p and p.get("moves"):
+            self.tip.setText(self.tip.text() + f"    ·    改名或移动 {len(p['moves'])} 项")
         vals = [
             f"{len(entries):,}" if scanned else "—",
             size(total) if scanned else "—",

@@ -24,7 +24,7 @@ def counts(p):
     if not p:
         return 0, 0, 0
     return (
-        len(p["ops"]) + len(p["dirs"]),
+        len(p["ops"]) + len(p["dirs"]) + len(p.get("moves", ())),
         sum(pending_git(row) for row in p["git"].values()),
         len(p["conf"]) + len(p["deleted"]),
     )
@@ -107,10 +107,11 @@ def _ordinary(session, plan, actions):
     if (
         plan["ops"]
         or plan["dirs"]
+        or plan.get("moves")
         or any(pending_git(x) for x in plan["git"].values())
         or any(plan["base"].get(k) != v for k, v in plan["equal"].items())
     ):
-        _, errors = session.apply(plan, True)
+        _, errors = session.apply(dict(plan, removals=[]), True)
     if actions and not errors:
         # The file phase updates baseline records on this same locked session.
         base = session.nodes["desktop"].base_get()

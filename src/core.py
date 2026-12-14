@@ -494,6 +494,16 @@ def base_put(pairs):
         db.executemany("insert or replace into pairs values(?,?)", pairs.items())
 
 
+def base_move(old, new, previous, digest):
+    # Keep the pair in one transaction, including renames that only change case.
+    with closing(sqlite3.connect(STATE / "pairs.sqlite")) as db, db:
+        changed = db.execute(
+            "UPDATE pairs SET k=?,sha=? WHERE k=? AND sha=?", (new, digest, old, previous)
+        )
+        if changed.rowcount != 1:
+            raise ValueError("同步记录已变化，请重扫")
+
+
 def base_remove(key):
     with closing(sqlite3.connect(STATE / "pairs.sqlite")) as db, db:
         db.execute("delete from pairs where k=?", (key,))
@@ -977,8 +987,49 @@ def check_previous(target, old):
 
 
 def check_absent(key):
-    if file_target(key, False).exists():
-        raise ValueError("缺失文件已重新出现，请重扫")
+    if not key:
+        raise ValueError("缺少要核对的文件名")
+    try:
+        file_target(key, False).lstat()
+    except FileNotFoundError:
+        return True
+    raise ValueError("缺失文件已重新出现，请重扫")
+
+
+def _move_paths(old, new, info, receiving):
+    if not old or not new or old == new:
+        raise ValueError("无效的改名路径")
+    here, there = (old, new) if receiving else (new, old)
+    source = file_target(here, receiving)
+    dest = file_target(there, receiving)
+    if old.casefold() == new.casefold():
+        if (
+            old.rpartition("/")[0] != new.rpartition("/")[0]
+            or source.resolve(strict=True).name != source.name
+            or not source.samefile(dest)
+        ):
+            raise ValueError("文件名大小写已变化，请重扫")
+    else:
+        check_absent(there)
+    check_previous(source, info)
+    st = source.stat()
+    if st.st_size != info[1] or st.st_mtime_ns != info[2]:
+        raise ValueError("改名或移动前文件已变化，请重扫")
+    return source, dest
+
+
+def verify_move(old, new, info):
+    _move_paths(old, new, info, False)
+    return True
+
+
+def move_synced(old, new, info):
+    source, dest = _move_paths(old, new, info, True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if file_target(new, True) != dest or file_target(old, True) != source:
+        raise ValueError("移动路径已变化，请重扫")
+    # Windows rename never replaces a different file. No copy or fallback delete.
+    source.rename(dest)
     return True
 
 

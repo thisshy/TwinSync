@@ -13,7 +13,6 @@ from appearance import (
     panel,
     read_prefs,
     recolor_buttons,
-    set_details,
     tone,
     write_prefs,
 )
@@ -49,8 +48,10 @@ from PySide6.QtWidgets import (
 )
 
 import core as c
+import file_changes as fc
 from single_window import acquire
 from sync import LABEL, Session, copy_name, latest_source, size
+from sync_confirmation import confirm_sync
 from worker import VERSION
 
 WINDOW_TITLE = f"TwinSync {VERSION}  ·  桌面同步"
@@ -291,7 +292,7 @@ class Window(QMainWindow):
         layout.addWidget(self.conf)
         layout.addWidget(
             label(
-                "只执行已勾选且指定处理方式的行。恢复会补回缺失文件，同步删除会永久删除剩余一端的文件。",
+                "已勾选的红色删除项随一键同步执行。取消勾选可跳过，选「恢复缺失文件」可补回原件。",
                 "small",
             )
         )
@@ -657,6 +658,14 @@ class Window(QMainWindow):
             )
         self.needs_git = any(x not in ("已对齐", "需处理") for x in self.states.values())
         self.need_base = any(p.get("base", {}).get(k) != v for k, v in p["equal"].items())
+        for old, new, side in p.get("moves", ()):
+            self.file_entry(new, side, 0, fc.kind(old, new))
+            i = self.files.rowCount() - 1
+            path = self.files.item(i, 1)
+            path.setText("  " + old + "  →  " + new)
+            path.setToolTip(old + "  →  " + new)
+            self.files.item(i, 2).setText("  无需传输  ")
+            self.files.item(i, 2).setToolTip("接收端直接改名或移动，无需传输文件内容")
         for k, s in p["ops"]:
             dst = "laptop" if s == "desktop" else "desktop"
             n = p["files"][s][k][1]
@@ -666,6 +675,7 @@ class Window(QMainWindow):
         self.files.blockSignals(False)
         self.files.setUpdatesEnabled(True)
         self.conf.blockSignals(True)
+        proposed = set(p.get("removals", ()))
         for tag, files in [("冲突", p["conf"]), ("单边删除", p["deleted"])]:
             for k in files:
 
@@ -696,6 +706,12 @@ class Window(QMainWindow):
                     pick.addItem(name, act)
                 self.picks[k] = pick
                 self.conf.setCellWidget(i, 4, pick)
+                if k in proposed:
+                    pick.setCurrentIndex(pick.findData("remove"))
+                    side = "desktop" if k in p["files"]["desktop"] else "laptop"
+                    cell = self.conf.item(i, 0)
+                    cell.setText("  删除 · " + LABEL[side] + "  ")
+                    cell.setCheckState(Qt.Checked)
                 pick.currentIndexChanged.connect(lambda _, key=k, i=i: self.choice_changed(key, i))
         self.conf.blockSignals(False)
         self.count_choices()
@@ -729,8 +745,12 @@ class Window(QMainWindow):
             )
             if p["dirs"]:
                 where.append(f"新建 {len(p['dirs'])} 个目录")
-            if p["conf"] or p["deleted"]:
-                where.append("冲突与单边删除需单独处理")
+            if p.get("moves"):
+                where.append(f"改名或移动 {len(p['moves'])} 项")
+            if proposed:
+                where.append(f"待删除 {len(proposed)} 项")
+            if p["conf"] or len(p["deleted"]) > len(proposed):
+                where.append("其余冲突需核对")
             self.summary.setText("    ·    ".join(where) or "请核对 Git 变更后再同步。")
         self.tabs.setCurrentIndex(
             1
@@ -788,7 +808,7 @@ class Window(QMainWindow):
         for i in range(self.files.rowCount()):
             k, s, n, t = self.files.item(i, 0).data(Qt.UserRole)
             match = (
-                term in k.casefold()
+                term in self.files.item(i, 1).text().casefold()
                 and (not d or s == ("desktop" if d == 1 else "laptop"))
                 and (not kind or kind == t)
                 and (
@@ -823,13 +843,22 @@ class Window(QMainWindow):
         hint = f"已选 {len(items)} / {self.files.rowCount()} 项   ·   {size(total)}"
         if hidden:
             hint += f"   ·   其中 {hidden} 项被筛选隐藏，仍会同步"
+        removals = self.chosen_deletions()
+        if removals:
+            hint += f"   ·   另有 {len(removals)} 项永久删除，见「冲突与删除」"
         self.selection_hint.setText(hint)
-        ready = bool(items or self.needs_git or self.need_base)
+        ready = bool(items or removals or self.needs_git or self.need_base)
         self.go.setEnabled(ready and not self.busy)
         self.go.setText(
-            "保存同步记录" if self.need_base and not items and not self.needs_git else "一键同步"
+            "保存同步记录"
+            if self.need_base and not items and not removals and not self.needs_git
+            else "一键同步"
         )
         self.emphasis(ready)
+
+    def chosen_deletions(self):
+        choices = self.choices()
+        return [key for key in self.plan.get("removals", ()) if choices.get(key) == "remove"]
 
     def selected_plan(self):
         chosen = {x[0] for _, x in self.checked()}
@@ -838,6 +867,8 @@ class Window(QMainWindow):
             p,
             ops=[x for x in p["ops"] if x[0] in chosen],
             dirs=[x for x in p["dirs"] if x[0] in chosen],
+            moves=[x for x in p.get("moves", ()) if x[1] in chosen],
+            removals=self.chosen_deletions(),
         )
 
     def conflict_color(self, deleted):
@@ -886,6 +917,8 @@ class Window(QMainWindow):
         self.checked_hint.setText(f"已勾选 {ticked} 项，跳过 {ticked - n} 项" if ticked else "")
         self.fix.setText(f"执行已设操作（{n}）")
         self.fix.setEnabled(bool(n) and bool(self.plan))
+        if self.plan and not self.files.signalsBlocked():
+            self.count_files()
 
     def check_conflicts(self, checked):
         self.conf.blockSignals(True)
@@ -935,37 +968,20 @@ class Window(QMainWindow):
                 lines.append(ACTIONS[act] + " · " + k)
             if act == "both":
                 lines.append("  另存为 " + copy_name(k, p["files"]["laptop"][k]))
-        prompt = QMessageBox(self)
-        prompt.setTextFormat(Qt.PlainText)
-        prompt.setWindowTitle("确认处理冲突与删除")
-        prompt.setIcon(QMessageBox.Warning if deletes else QMessageBox.Question)
-        prompt.setText(f"处理所选的 {len(actions)} 个文件？")
         stats = "覆盖或删除后无法撤销。此操作不执行 Git。"
-        if deletes:
-            stats += (
-                f"\n\n将永久删除剩余一端的 {len(deletes)} 个文件\n"
-                + "\n".join(deletes[:4])
-                + ("\n完整列表见详情。" if len(deletes) > 4 else "")
-            )
         if "both" in actions.values():
             stats += "\n保留两份时，原名采用台式机版本，笔记本版本另存为副本。"
         if "latest" in actions.values():
             stats += "\n已按修改时间逐项判断，展开详情可查看传输方向。"
-        prompt.setInformativeText(stats)
-        set_details(prompt, "\n".join(lines))
-        confirm = prompt.addButton(
-            "确认处理并永久删除" if deletes else "确认处理", QMessageBox.AcceptRole
-        )
-        cancel = prompt.addButton("取消", QMessageBox.RejectRole)
-        prompt.setDefaultButton(cancel)
-        prompt.exec()
-        if prompt.clickedButton() == confirm:
+        if confirm_sync(
+            self, "确认处理冲突与删除", f"处理所选的 {len(actions)} 个文件？", stats, lines, deletes
+        ):
             self.run_action(p, lambda s: s.resolve(p, actions), False)
 
     def apply(self):
         if not self.plan:
             return
-        if self.choices():
+        if self.choices().keys() - set(self.chosen_deletions()):
             QMessageBox.information(
                 self, "已有单独处理选项", "请先处理冲突与删除，或把处理方式改回「暂时跳过」。"
             )
@@ -974,6 +990,8 @@ class Window(QMainWindow):
         p = self.selected_plan()
         data = sum(p["files"][s][k][1] for k, s in p["ops"])
         msg = f"传输 {len(p['ops'])} 个文件，共 {size(data)}，新建 {len(p['dirs'])} 个目录。\n"
+        if p["moves"]:
+            msg += f"接收端直接改名或移动 {len(p['moves'])} 个文件。\n"
         hidden = sum(self.files.isRowHidden(i) for i, x in self.checked())
         if hidden:
             msg += f"其中包含 {hidden} 个被筛选隐藏的勾选项。\n"
@@ -982,26 +1000,17 @@ class Window(QMainWindow):
         if self.need_base:
             msg += "记录内容一致的文件，供以后判断修改和删除。\n"
         if p["files"]:
-            msg += "直接覆盖旧文件，不留备份。冲突和单边删除会跳过。\n"
+            msg += "覆盖不留备份。未处理的冲突和未勾选的删除项会跳过。\n"
         if not p["online"]:
             msg += "另一台电脑未连接，本次只处理本机 Git。\n"
         if self.keynames:
             msg += "\n以下敏感文件会进入私有仓库历史\n" + "\n".join(self.keynames) + "\n"
-        box = QMessageBox(self)
-        box.setWindowTitle("确认本次同步")
-        box.setTextFormat(Qt.PlainText)
-        box.setText("现在执行所选操作？")
-        box.setInformativeText(msg.strip())
-        details = [LABEL[s] + " 发出 · " + k for k, s in p["ops"]] + [
-            "新建 · " + k for k, s in p["dirs"]
-        ]
-        details += [r + " · " + tag for r, tag in self.states.items() if tag != "已对齐"]
-        if details:
-            set_details(box, "\n".join(details))
-        ok = box.addButton("确认同步", QMessageBox.AcceptRole)
-        box.setDefaultButton(box.addButton("取消", QMessageBox.RejectRole))
-        box.exec()
-        if box.clickedButton() == ok:
+        deletes = fc.deletion_list(p, p["removals"])
+        details = [fc.describe(*move) for move in p["moves"]]
+        details.extend(LABEL[s] + " 发出 · " + k for k, s in p["ops"])
+        details.extend("新建 · " + k for k, s in p["dirs"])
+        details.extend(r + " · " + tag for r, tag in self.states.items() if tag != "已对齐")
+        if confirm_sync(self, "确认本次同步", "现在执行所选操作？", msg.strip(), details, deletes):
             self.run_action(p, lambda s: s.apply(p, True), True)
 
     def run_action(self, plan, job, fetch_remote):
@@ -1024,7 +1033,14 @@ class Window(QMainWindow):
             self.prefs["last"] = time.strftime("%m-%d %H:%M")
             self.remember()
             self.recent.setText("上次同步  " + self.prefs["last"])
-            pending = bool(self.needs_git or p["ops"] or p["dirs"] or p["conf"] or p["deleted"])
+            pending = bool(
+                self.needs_git
+                or p["ops"]
+                or p["dirs"]
+                or p.get("moves")
+                or p["conf"]
+                or p["deleted"]
+            )
             self.status.setText(
                 "已自动复查   ·   "
                 + ("仅显示剩余差异" if pending else "所选范围已对齐")

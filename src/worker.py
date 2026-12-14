@@ -6,7 +6,7 @@ from core import Stream
 from cx_launch import reopen_codex
 from cx_store import Store
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 OPS = {
     fn.__name__: fn
     for fn in (
@@ -29,6 +29,9 @@ OPS = {
         c.history,
         c.mkdir,
         c.outgoing,
+        c.base_move,
+        c.verify_move,
+        c.move_synced,
         c.base_remove,
         c.check_absent,
         c.remove_synced,

@@ -8,7 +8,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QHBoxLayout,
-    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QTabWidget,
@@ -17,12 +16,14 @@ from PySide6.QtWidgets import (
 
 import core as c
 import cx_plan as cx
+import file_changes as fc
 import handoff
-from appearance import button, label, mark, panel, recolor_buttons, set_details
+from appearance import button, label, mark, panel, recolor_buttons
 from cx_backup_ui import CodexBackups
 from cx_selection import Selection
 from handoff_ui import DesktopReview, detail_lines, has_work
 from sync import LABEL, Session, size
+from sync_confirmation import confirm_sync
 
 
 class Work(QThread):
@@ -432,40 +433,22 @@ class CodexDialog(QDialog):
             lines.append("完整记忆将覆盖接收端两版记忆和主动笔记。")
         if any(r["kind"] in ("规则", "技能") for _, r, _ in picks):
             lines.append("规则和技能会影响新对话，请核对来源。")
-        deletes = [
-            next(LABEL[s] for s in LABEL if k in p["files"][s]) + " · " + k
-            for k, v in actions.items()
-            if v == "remove"
-        ]
-        if deletes:
-            lines.append(
-                f"将永久删除以下 {len(deletes)} 个文件，完整名单见详情。\n" + "\n".join(deletes[:3])
-            )
+        deletes = fc.deletion_list(p, [k for k, v in actions.items() if v == "remove"]) if p else []
         for i, row, selected in picks:
             action = self.selection.actions[i]
             if any(job.get("fork") for job in selected):
                 action += "（新版覆盖旧版）"
             details.append(f"{action} · {row['project'] or row['kind']} · {row['title']}")
-        prompt = QMessageBox(self)
-        prompt.setTextFormat(Qt.PlainText)
-        prompt.setWindowTitle("确认同步")
-        prompt.setIcon(
-            QMessageBox.Warning
-            if deletes or forks or any(j["kind"] == "memory" for j in jobs)
-            else QMessageBox.Question
-        )
-        prompt.setText(
-            "确认双向同步，准备切换到" + self.target + "？" if p else "执行所选 Codex 同步？"
-        )
-        prompt.setInformativeText("\n".join(lines))
-        if details:
-            set_details(prompt, "\n".join(details))
-        ok = prompt.addButton(
-            "确认同步并永久删除" if deletes else "确认同步", QMessageBox.AcceptRole
-        )
-        prompt.setDefaultButton(prompt.addButton("取消", QMessageBox.RejectRole))
-        prompt.exec()
-        if prompt.clickedButton() == ok:
+        question = "确认双向同步，准备切换到" + self.target + "？" if p else "执行所选 Codex 同步？"
+        if confirm_sync(
+            self,
+            "确认同步",
+            question,
+            "\n".join(lines),
+            details,
+            deletes,
+            bool(forks or any(j["kind"] == "memory" for j in jobs)),
+        ):
             self.run(
                 lambda s, notify: handoff.execute(
                     s, snap, jobs, actions, wait, reopen, self.cancel, notify

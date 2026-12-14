@@ -2,6 +2,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import core as c
+import file_changes as fc
 import journal
 import network_info
 from link import Local, Remote, copy
@@ -184,6 +185,7 @@ class Session:
                         for k in sorted(set(scans[s]["dirs"]) - set(scans[t]["dirs"]))
                         if k not in base
                     ]
+                fc.classify(plan)
         return plan
 
     def git_sync(self, r, row):
@@ -358,6 +360,8 @@ class Session:
             return self._apply(plan, allow_git, log)
 
     def _apply(self, plan, allow_git, log):
+        if plan.get("errors") and (plan.get("removals") or plan.get("moves")):
+            raise ValueError("扫描有错误，已停止移动和删除，请重新扫描")
         if set(plan["git"]) and allow_git and plan["online"] != (len(self.nodes) == 2):
             raise ValueError("连接状态已变化，请重扫")
         if plan["files"] and len(self.nodes) != 2:
@@ -440,9 +444,8 @@ class Session:
             finally:
                 if done:
                     db.base_put(done)
-        result.append(
-            f"文件传输 {ok} 项 · 冲突保留 {len(plan['conf'])} 项 · 单边删除保留 {len(plan['deleted'])} 项"
-        )
+        changes = fc.apply_changes(self, plan, log, failed)
+        result.append(f"文件传输 {ok} 项 · 冲突保留 {len(plan['conf'])} 项" + changes)
         journal.legacy(result[-1])
         for e in failed:
             journal.legacy("未完成 · " + e)

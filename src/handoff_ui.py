@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import file_changes as fc
 from appearance import label, tone
 from handoff import pending_git
 from sync import LABEL, latest_source, size
@@ -44,6 +45,7 @@ def has_work(p):
         and (
             p["ops"]
             or p["dirs"]
+            or p.get("moves")
             or any(pending_git(x) for x in p["git"].values())
             or any(p.get("base", {}).get(k) != v for k, v in p["equal"].items())
         )
@@ -61,6 +63,7 @@ def detail_lines(p, actions):
                 lines.append("  " + LABEL[s] + (" 删除 " if sha == "deleted" else " 提交 ") + key)
             if x.get("rules"):
                 lines.append("  " + LABEL[s] + " 更新 .gitignore")
+    lines.extend(fc.describe(*move) for move in p.get("moves", ()))
     lines.extend(desc(s) + " · " + k for k, s in p["ops"])
     lines.extend("新建目录 · " + LABEL[s] + " · " + k for k, s in p["dirs"])
     lines.extend(CHOICES[v] + " · " + k for k, v in actions.items())
@@ -113,8 +116,9 @@ class DesktopReview(QWidget):
             "检查范围  "
             + scope[:58]
             + ("…" if len(scope) > 58 else "")
-            + "    ·    文件与仓库双向同步，冲突和删除默认跳过。"
+            + "    ·    冲突默认跳过，红色删除项可改为跳过或恢复。"
         )
+        proposed = set(p.get("removals", ()))
         for text, keys, color in [
             ("冲突", p["conf"], "#" + tone(3)[0]),
             ("单边删除", p["deleted"], "#d44848"),
@@ -135,9 +139,19 @@ class DesktopReview(QWidget):
                     if value == "latest" and not latest_source(p["files"], k):
                         continue
                     b.addItem(name, value)
+                if k in proposed:
+                    b.setCurrentIndex(b.findData("remove"))
+                    row.setForeground(0, QColor(color))
                 self.tree.setItemWidget(row, 3, b)
                 self.picks[k] = b
                 b.currentIndexChanged.connect(lambda *_: self.changed.emit())
+        if p.get("moves"):
+            parent = self.group("改名与移动", len(p["moves"]), True)
+            for old, new, side in p["moves"]:
+                row = QTreeWidgetItem(
+                    parent, [old + " → " + new, "", "", fc.kind(old, new) + " · " + desc(side)]
+                )
+                row.setToolTip(0, fc.describe(old, new, side))
         files = p["ops"]
         dirs = p["dirs"]
         if files or dirs:
