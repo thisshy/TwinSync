@@ -14,7 +14,6 @@ from cx_selection import Selection
 
 FORWARD = "台式机 → 笔记本"
 REVERSE = "笔记本 → 台式机"
-BOTH = "双方各保留两份"
 STAMP = 1796399999
 
 
@@ -29,7 +28,7 @@ def sample_plan():
         rows=[
             entry("聊天", "标题一", "新增", {FORWARD: [a]}, "Work", STAMP),
             entry("聊天", "日常", "续传", {REVERSE: [b]}, "无项目", STAMP),
-            entry("聊天", "标题二", "分叉", {BOTH: [a, b]}, "Work", STAMP),
+            entry("聊天", "标题二", "分叉", {REVERSE: [b]}, "Work", STAMP),
             entry("规则", "AGENTS.md", "版本不同，请选方向", rules, checked=False),
             entry("技能", "tool", "新增", {FORWARD: rules[FORWARD]}, tip="skills/tool/README.md"),
             entry("记忆笔记", "notes.md", "单边移除，保留原状"),
@@ -65,11 +64,11 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("无项目", w.items[1].parent().text(0))
         self.assertEqual(w.items[0].text(1), time.strftime("%m-%d %H:%M", time.localtime(STAMP)))
         self.assertEqual(w.items[0].text(2), "1.0 KB")
-        self.assertEqual(w.items[2].text(2), "3.0 KB")
+        self.assertEqual(w.items[2].text(2), "2.0 KB")
         self.assertEqual(w.items[5].text(2), "—")
         self.assertEqual(self.indices(), [0, 1, 2, 4])
-        self.assertEqual(w.actions[2], BOTH)
-        self.assertIs(w.selected()[2][2], self.plan["rows"][2]["choices"][BOTH])
+        self.assertEqual(w.actions[2], REVERSE)
+        self.assertIs(w.selected()[2][2], self.plan["rows"][2]["choices"][REVERSE])
 
     def test_bulk_skips_collapsed_and_filtered_rows(self):
         w = self.widget
@@ -82,7 +81,7 @@ class SelectionTests(unittest.TestCase):
         w.choose(False)
         self.assertEqual(self.indices(), [0, 2, 4])
         w.find.setText(" wORK ")
-        w.direction.setCurrentText(BOTH)
+        w.direction.setCurrentText(REVERSE)
         self.assertEqual(w.hidden_count(), 2)
         w.choose(False)
         self.assertEqual(self.indices(), [0, 2, 4])

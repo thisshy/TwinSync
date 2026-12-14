@@ -47,6 +47,28 @@ class Refresh(unittest.TestCase):
         self.window.selection = ["X"]
         self.session = self.enterContext(patch("main.Session")).return_value.__enter__.return_value
 
+    def test_confirmation_details_always_use_white_paper(self):
+        from PySide6.QtGui import QPalette
+        from PySide6.QtWidgets import QLineEdit, QMessageBox, QPlainTextEdit, QTextEdit, QTreeWidget
+
+        from appearance import apply_theme, set_details
+
+        for dark in (True, False):
+            apply_theme(self.window, dark)
+            msg = QMessageBox(self.window)
+            msg.setInformativeText("项目清单")
+            set_details(msg, "example.txt")
+            text = msg.findChild(QTextEdit)
+            text.ensurePolished()
+            self.assertEqual(text.palette().color(QPalette.Base).name(), "#ffffff")
+            self.assertEqual(text.palette().color(QPalette.Text).name(), "#142c3d")
+            self.assertGreaterEqual(text.minimumHeight(), 180)
+            msg.close()
+        for cls in (QLineEdit, QPlainTextEdit, QTreeWidget):
+            field = cls()
+            field.ensurePolished()
+            self.assertEqual(field.palette().color(QPalette.Base).name(), "#ffffff")
+
     def run_operation(self, old, new, failed=None, resolve=False):
         w = self.window
         w.display(old)

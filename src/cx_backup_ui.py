@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 import core as c
 import cx_backup as backups
-from appearance import button, label, mark, panel, recolor_buttons
+from appearance import button, label, mark, panel, recolor_buttons, set_details
 from cx_store import Store
 from sync import size
 
@@ -193,8 +193,8 @@ class CodexBackups(QDialog):
             body += "\n完整记忆将替换两版记忆目录、笔记和数据库。"
         body += "\n恢复前会单独备份现状。请保持本机 Codex 关闭。"
         msg.setInformativeText(body)
-        msg.setDetailedText(
-            plan["name"] + "\n" + "\n".join(plan["details"] + ["跳过 · " + k for k in skip])
+        set_details(
+            msg, plan["name"] + "\n" + "\n".join(plan["details"] + ["跳过 · " + k for k in skip])
         )
         yes = msg.addButton("确认恢复", QMessageBox.AcceptRole)
         msg.setDefaultButton(msg.addButton("取消", QMessageBox.RejectRole))

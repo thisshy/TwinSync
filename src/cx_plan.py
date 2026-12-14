@@ -5,8 +5,8 @@ import uuid
 from collections import defaultdict
 
 import journal
-from cx_chats import ensure, match, valid_id
-from cx_store import filetype
+from cx_chats import ensure, match, update_order, valid_id
+from cx_store import filetype, skill_allowed
 from network_info import Rate
 from sync import LABEL
 
@@ -15,7 +15,7 @@ OTHER = {D: L, L: D}
 
 
 def twin_id(uid, side):
-    # Reproducible, independent copies. Preserve both original IDs on their home devices.
+    # Recognize pre-2.2.3 mirrors only. New transfers always use the original ID.
     return str(uuid.uuid5(uuid.UUID(uid), "TwinSync-2.1/" + side))
 
 
@@ -32,18 +32,20 @@ def entry(kind, title, status, choices=None, project="", when=0, checked=True, t
     )
 
 
-def chat_job(side, a, b, info, old=None, branch="", offset=0, prefix=""):
-    return dict(
+def chat_job(side, uid, info, old=None, *, offset=0, prefix="", fork=None):
+    job = dict(
         kind="chat",
         side=side,
-        src_id=a,
-        dest_id=b,
+        src_id=uid,
+        dest_id=uid,
         src=info,
         dst=old,
-        branch=branch,
         offset=offset,
         prefix=prefix,
     )
+    if fork:
+        job["fork"] = fork
+    return job
 
 
 def chat_plan(nodes, inv, note):
@@ -51,123 +53,99 @@ def chat_plan(nodes, inv, note):
     rows = {s: inv[s]["rows"] for s in OTHER}
     ids = {s: set(inv[s]["ids"]) for s in OTHER}
     keys = set(rows[D]) | set(rows[L])
-    # Match already split pairs by origin. Never resurrect an archived counterpart.
-    mirrors = {
-        (s, uid): twin_id(uid, s)
-        for s in OTHER
-        for uid in ids[s]
-        if valid_id(uid) and twin_id(uid, s) in ids[OTHER[s]]
-    }
-    targets = set(mirrors.values())
+    # Older releases generated a separate ID for each copy. Leave those copies local.
+    mirrors = {twin_id(uid, side) for side in OTHER for uid in ids[side] if valid_id(uid)}
     results = []
-    for (s, uid), mirror in mirrors.items():
-        y = rows[OTHER[s]].get(mirror)
-        if uid not in rows[s] and y:
-            results.append(
-                entry(
-                    "聊天",
-                    y["title"],
-                    "原对话超出同步范围，保留分支",
-                    project=y["project"] or "无项目",
-                    when=y["date"],
-                )
-            )
 
-    def compare(side, a, b, split=False):
+    def compare(side, uid):
         other = OTHER[side]
-        x = rows[side].get(a)
-        y = rows[other].get(b)
-        if not x:
-            return
+        x, y = rows[side][uid], rows[other].get(uid)
 
-        def line(status, choices=None, checked=True, tip=""):
+        def line(status, job=None, tip=""):
+            choices = {}
+            if job:
+                source = job["side"]
+                choices[LABEL[source] + " → " + LABEL[OTHER[source]]] = [job]
+            title = job["src"]["title"] if job else x["title"]
             results.append(
                 entry(
                     "聊天",
-                    x["title"],
+                    title,
                     status,
                     choices,
                     x["project"] or "无项目",
                     max(x["date"], y["date"] if y else 0),
-                    checked,
-                    tip or status,
+                    tip=tip or status,
                 )
             )
 
         if x["reason"] or (y and y["reason"]):
             return line(x["reason"] or y["reason"])
-        if not y and b in ids[other]:
+        if not y and uid in ids[other]:
             return line("另一端已存在，超出同步范围")
-        if x["owner"] and (inv[other]["owner"] != x["owner"] or inv[side]["owner"] != x["owner"]):
+        if x["owner"] and any(inv[s]["owner"] != x["owner"] for s in OTHER):
             return line("对话账号不匹配")
         match(x["project"], inv[other]["projects"])
         if not y:
-            action = LABEL[side] + " → " + LABEL[other]
-            branch = LABEL[side] + "分支" if split else ""
-            return line(
-                ("独立分支" if split else "新增") + f" · {x['count']} 轮",
-                {action: [chat_job(side, a, b, x, branch=branch)]},
-            )
-        if y["owner"] and inv[side]["owner"] != y["owner"]:
-            return line("接收端账号不匹配")
+            return line(f"新增 · {x['count']} 轮", chat_job(side, uid, x))
+        if y["owner"] and any(inv[s]["owner"] != y["owner"] for s in OTHER):
+            return line("对话账号不匹配")
+        if x["project"].casefold() != y["project"].casefold():
+            return line("两端项目不同，跳过更新")
         match(y["project"], inv[side]["projects"])
-        n1, h1 = nodes[side].cx_probe(a, x, a)
-        n2, h2 = nodes[other].cx_probe(b, y, a)
+        n1, h1 = nodes[side].cx_probe(uid, x, uid)
+        n2, h2 = nodes[other].cx_probe(uid, y, uid)
         if h1 == h2:
-            if x["project"] != y["project"]:
-                return line("两端已有聊天的项目归属不同，保留原状")
             return
-        long, sid, did, new, old, n, expected = (
-            (side, a, b, x, y, n2, h2) if n1 > n2 else (other, b, a, y, x, n1, h1)
-        )
-        if n1 != n2 and nodes[long].cx_probe(sid, new, a, n)[1] == expected:
-            if new["project"].casefold() != old["project"].casefold():
-                return line("两端项目不同，跳过更新")
-            peer = OTHER[long]
-            # Verify the receiver's physical prefix after logical branch matching.
-            target_hash = nodes[peer].cx_probe(did, old, did)[1] if did != a else expected
-            if nodes[long].cx_probe(sid, new, did, n)[1] != target_hash:
-                return line("分支引用不同，跳过更新")
+        if n1 != n2:
+            sender, new, old, n, prefix = (side, x, y, n2, h2) if n1 > n2 else (other, y, x, n1, h1)
+            if nodes[sender].cx_probe(uid, new, uid, n)[1] == prefix:
+                return line(
+                    f"续传 · {old['count']} → {new['count']} 轮",
+                    chat_job(sender, uid, new, old, offset=n, prefix=prefix),
+                )
+
+        # Neither log extends the other. Compare Codex's timestamps, never file dates or sizes.
+        if x["owner"] != y["owner"]:
+            return line("分叉 · 账号不同，跳过")
+        order = update_order(x, y)
+        if not order:
             return line(
-                f"续传 · {old['count']} → {new['count']} 轮",
-                {
-                    LABEL[long] + " → " + LABEL[peer]: [
-                        chat_job(long, sid, did, new, old, offset=n, prefix=target_hash)
-                    ]
-                },
+                "分叉 · 更新时间相同，跳过", tip="无法判断哪边更新，请在要保留的一端续聊后重扫。"
             )
-        if split:
-            return line("独立分支再次分叉，双方原件保留")
-        jobs = []
-        for source, meta in [(side, x), (other, y)]:
-            new_id = twin_id(a, source)
-            ensure(new_id not in ids[OTHER[source]], "分支编号已在另一端使用")
-            jobs.append(chat_job(source, a, new_id, meta, branch=LABEL[source] + "分支"))
+        sender, new, old, src_hash, dst_hash = (
+            (side, x, y, h1, h2) if order > 0 else (other, y, x, h2, h1)
+        )
+        job = chat_job(sender, uid, new, old, fork={"src": src_hash, "dst": dst_hash})
+        stamps = [
+            LABEL[s] + " " + time.strftime("%m-%d %H:%M:%S", time.localtime(r["date"]))
+            for s, r in ((side, x), (other, y))
+        ]
         line(
-            "分叉 · " + str(x["count"]) + " / " + str(y["count"]) + " 轮",
-            {"双方各保留两份": jobs},
-            True,
-            "两台电脑均保留本机原对话，另一端以独立分支导入，各自保留原项目。",
+            "分叉 · 新版覆盖旧版",
+            job,
+            "\n".join(
+                stamps
+                + [
+                    f"保留{LABEL[sender]}的 {new['count']} 轮，覆盖另一端的 {old['count']} 轮。覆盖前自动备份。"
+                ]
+            ),
         )
 
-    for uid in sorted(
-        keys - targets,
-        key=lambda k: max(rows[s].get(k, {}).get("date", 0) for s in OTHER),
-        reverse=True,
-    ):
-        s = D if uid in rows[D] else L
+    def recent(uid):
+        return max(rows[s].get(uid, {}).get("date", 0) for s in OTHER)
+
+    for uid in sorted(keys - mirrors, key=recent, reverse=True):
+        side = D if uid in rows[D] else L
         try:
             ensure(valid_id(uid), "不支持的会话编号")
-            if (D, uid) in mirrors or (L, uid) in mirrors:
-                for source in OTHER:
-                    if uid in rows[source]:
-                        compare(source, uid, twin_id(uid, source), True)
-            else:
-                compare(s, uid, uid)
-        except ValueError as e:
-            r = rows[s][uid]
+            compare(side, uid)
+        except ValueError as exc:
+            r = rows[side][uid]
             results.append(
-                entry("聊天", r["title"], str(e), project=r["project"] or "无项目", when=r["date"])
+                entry(
+                    "聊天", r["title"], str(exc), project=r["project"] or "无项目", when=r["date"]
+                )
             )
     return results
 
@@ -177,6 +155,8 @@ def preferences_plan(inv, seen):
     same = {}
     left, right = inv[D]["files"], inv[L]["files"]
     for key in sorted(set(left) | set(right)):
+        if not all(skill_allowed(key, inv[side].get("skill_allowlist")) for side in OTHER):
+            continue
         a, b = left.get(key), right.get(key)
         if a == b:
             same[key] = a
@@ -236,7 +216,7 @@ def scan(session, flags, mem_source=""):
         inv[side] = nodes[side].cx_scan(flags, now)
     rows = []
     if "chats" in flags:
-        session.note("核对最近 14 天对话、项目和分支")
+        session.note("核对最近 14 天对话、项目和更新时间")
         rows += chat_plan(nodes, inv, session.note)
     add, same = preferences_plan(inv, nodes[D].cx_prior())
     rows.extend(add)

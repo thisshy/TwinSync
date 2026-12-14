@@ -13,6 +13,7 @@ from appearance import (
     panel,
     read_prefs,
     recolor_buttons,
+    set_details,
     tone,
     write_prefs,
 )
@@ -950,7 +951,7 @@ class Window(QMainWindow):
         if "latest" in actions.values():
             stats += "\n已按修改时间逐项判断，展开详情可查看传输方向。"
         prompt.setInformativeText(stats)
-        prompt.setDetailedText("\n".join(lines))
+        set_details(prompt, "\n".join(lines))
         confirm = prompt.addButton(
             "确认处理并删除" if deletes else "确认处理", QMessageBox.AcceptRole
         )
@@ -995,7 +996,7 @@ class Window(QMainWindow):
         ]
         details += [r + " · " + tag for r, tag in self.states.items() if tag != "已对齐"]
         if details:
-            box.setDetailedText("\n".join(details))
+            set_details(box, "\n".join(details))
         ok = box.addButton("确认同步", QMessageBox.AcceptRole)
         box.setDefaultButton(box.addButton("取消", QMessageBox.RejectRole))
         box.exec()

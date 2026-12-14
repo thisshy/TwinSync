@@ -196,17 +196,112 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(len(sql(self.l, chat.HISTORY, "SELECT * FROM thread_items")), 2)
         self.assertTrue(list(self.s.nodes["laptop"].backup.rglob("*.zst")))
 
-    def test_fork_and_rescan(self):
-        uid = seed(self.l, lines=("left",), compressed=True)
-        seed(self.d, uid, lines=("right",))
-        p = self.scan()
-        self.assertEqual(len(jobs(p)), 2)
-        self.apply(p)
-        self.assertEqual(self.scan()["rows"], [])
+    def test_fork_newer_shorter_overwrites_one_id(self):
+        uid = seed(self.l, project=True, lines=("new",), age=400)
+        seed(self.d, uid, project=True, lines=("old", "old2"), age=900, compressed=True)
+        sql(self.d, chat.STATE, "UPDATE threads SET is_pinned=1,name='local'")
+        plan1 = self.scan()
+        self.assertEqual(len(jobs(plan1)), 1)
+        job = jobs(plan1)[0]
+        self.assertEqual((job["side"], job["src_id"], job["dest_id"]), ("laptop", uid, uid))
+        self.assertTrue(job["fork"])
+        self.assertEqual(self.apply(plan1), 1)
+        self.assertFalse(self.scan()["rows"])
         for h in (self.d, self.l):
-            self.assertEqual(len(sql(h, chat.STATE, "SELECT id FROM threads")), 2)
-        sql(self.d, chat.STATE, "UPDATE threads SET archived=1 WHERE id=?", uid)
+            self.assertEqual(sql(h, chat.STATE, "SELECT id FROM threads"), [(uid,)])
+            self.assertEqual(sql(h, chat.HISTORY, "SELECT item FROM thread_items"), [("new",)])
+        self.assertEqual(
+            sql(self.d, chat.STATE, "SELECT name,is_pinned,cwd FROM threads"),
+            [("local", 1, str(self.d))],
+        )
+        from cx_backup import preview, restore
+
+        dest = self.s.nodes["desktop"]
+        self.assertTrue(list(dest.backup.rglob("*.zst")))
+        restore(dest, preview(dest, c.CODEX_BACKUP_DIR, dest.backup.name))
+        self.assertEqual(
+            sql(self.d, chat.HISTORY, "SELECT item FROM thread_items"), [("old",), ("old2",)]
+        )
+
+    def test_fork_uses_milliseconds_and_skips_ties(self):
+        uid = seed(self.d, lines=("D",))
+        seed(self.l, uid, lines=("L",))
+        stamp = int(time.time()) - 600
+        for h in (self.d, self.l):
+            sql(
+                h,
+                chat.STATE,
+                "UPDATE threads SET updated_at=?,updated_at_ms=?",
+                stamp,
+                stamp * 1000,
+            )
         self.assertFalse(jobs(self.scan()))
+        sql(self.d, chat.STATE, "UPDATE threads SET updated_at_ms=updated_at_ms+1")
+        sql(self.l, chat.HISTORY, "UPDATE thread_turns SET turn_id='other'")
+        p = self.scan()
+        self.assertEqual([j["side"] for j in jobs(p)], ["desktop"])
+        self.apply(p)
+        self.assertFalse(self.scan()["rows"])
+        self.assertEqual(sql(self.l, chat.HISTORY, "SELECT item FROM thread_items"), [("D",)])
+
+    def test_fork_refuses_stale_target_and_different_projects(self):
+        uid = seed(self.d, lines=("new",), age=500)
+        seed(self.l, uid, lines=("old",), age=900)
+        p = self.scan()
+        sql(self.l, chat.STATE, "UPDATE threads SET updated_at_ms=updated_at_ms+1")
+        with self.assertRaises(RuntimeError):
+            self.apply(p)
+        self.assertEqual(sql(self.l, chat.HISTORY, "SELECT item FROM thread_items"), [("old",)])
+        sql(self.l, chat.UI, "DELETE FROM settings WHERE key=?", chat.LOOSE)
+        self.assertFalse(jobs(self.scan()))
+
+    def test_fork_legacy_copies_stay_local(self):
+        uid = seed(self.d, lines=("D",), age=700)
+        seed(self.l, uid, lines=("L",), age=400)
+        seed(self.d, plan.twin_id(uid, "laptop"), lines=("legacy",))
+        seed(self.l, plan.twin_id(uid, "desktop"), lines=("legacy",))
+        p = self.scan()
+        self.assertEqual([j["dest_id"] for j in jobs(p)], [uid])
+        self.apply(p)
+        self.assertFalse(self.scan()["rows"])
+        for home in (self.d, self.l):
+            self.assertEqual(len(sql(home, chat.STATE, "SELECT id FROM threads")), 2)
+
+    def test_fork_import_failure_keeps_original(self):
+        uid = seed(self.d, lines=("new",), age=300)
+        seed(self.l, uid, lines=("old",), age=900)
+        page = self.scan()
+        path = next((self.l / "sessions").glob("*.jsonl"))
+        original = path.read_bytes()
+        sql(
+            self.l,
+            chat.HISTORY,
+            "CREATE TRIGGER fail BEFORE INSERT ON thread_items "
+            "BEGIN SELECT RAISE(ABORT,'test'); END",
+        )
+        with self.assertRaises(RuntimeError):
+            self.apply(page)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(sql(self.l, chat.HISTORY, "SELECT item FROM thread_items"), [("old",)])
+
+    def test_skill_allowlist_applies_on_scan_and_receive(self):
+        for key in ("one", "two"):
+            source = self.d / "skills" / key
+            source.mkdir(parents=True)
+            (source / "SKILL.md").write_text("test")
+        cfg = self.s.nodes["laptop"].state / "codex-skill-allowlist.json"
+        cfg.write_text('["one"]')
+        page = self.scan("skills")
+        self.assertEqual([row["title"] for row in page["rows"]], ["one"])
+        cfg.write_text("[]")
+        with self.assertRaisesRegex(RuntimeError, "技能"):
+            self.apply(page)
+        self.assertFalse((self.l / "skills").exists())
+        self.assertFalse(jobs(self.scan("skills")))
+        cfg.write_text('["one"]')
+        self.assertEqual(self.apply(self.scan("skills")), 1)
+        self.assertTrue((self.l / "skills/one/SKILL.md").exists())
+        self.assertFalse((self.l / "skills/two").exists())
 
     def test_failed_insert_rolls_back(self):
         seed(self.d)

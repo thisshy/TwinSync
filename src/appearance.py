@@ -3,8 +3,8 @@
 import json
 import os
 
-from PySide6.QtCore import QByteArray, QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QByteArray, QLibraryInfo, QPointF, QRectF, QSize, Qt, QTranslator
+from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QProxyStyle,
     QPushButton,
     QStyle,
+    QTextEdit,
     QVBoxLayout,
 )
 
@@ -167,10 +168,24 @@ class TwinStyle(QProxyStyle):
         painter.restore()
 
 
+def set_details(box, text):
+    box.setDetailedText(text)
+    # The native default is only a few lines high, with a very narrow path column.
+    info = box.findChild(QLabel, "qt_msgbox_informativelabel")
+    if info:
+        info.setMinimumWidth(440)
+    editor = box.findChild(QTextEdit)
+    if editor:
+        editor.setFixedHeight(196)
+
+
 def apply_theme(win, dark):
     app = QApplication.instance()
     app.setProperty("twDark", dark)
     if not app.property("twStyle"):
+        translator = QTranslator(app)
+        if translator.load("qtbase_zh_CN", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+            app.installTranslator(translator)
         app.setStyle(TwinStyle("Fusion"))
         app.setProperty("twStyle", True)
     bg, paper, ink, muted, line, alt, tag, accent, hover, sel, weak = (
@@ -202,6 +217,26 @@ def apply_theme(win, dark):
             "#899bac",
         )
     )
+    # Qt creates some viewports lazily (including QMessageBox details).
+    # Supply a complete foreground/background pair regardless of the Windows theme.
+    palette = app.palette()
+    for role, color in (
+        (QPalette.Base, paper),
+        (QPalette.AlternateBase, alt),
+        (QPalette.Text, ink),
+        (QPalette.Window, bg),
+        (QPalette.WindowText, ink),
+        (QPalette.PlaceholderText, muted),
+        (QPalette.Button, paper),
+        (QPalette.ButtonText, ink),
+        (QPalette.Highlight, sel),
+        (QPalette.HighlightedText, ink),
+        (QPalette.ToolTipBase, paper),
+        (QPalette.ToolTipText, ink),
+    ):
+        palette.setColor(role, QColor(color))
+    palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(weak))
+    app.setPalette(palette)
     app.setStyleSheet(f"""
     QWidget{{color:{ink};font:10pt 'Microsoft YaHei UI'}}
     QMainWindow,QDialog,QMessageBox,QWidget#canvas{{background:{bg}}}
@@ -236,12 +271,15 @@ def apply_theme(win, dark):
     QTabBar::tab{{color:{muted};margin-right:15px;padding:10px 12px;border-bottom:3px solid transparent}}
     QTabBar::tab:hover{{color:{ink}}}
     QTabBar::tab:selected{{color:{accent};font-weight:600;border-color:{accent}}}
-    QTableWidget,QPlainTextEdit{{background:{paper};alternate-background-color:{alt};border:1px solid {line};border-radius:10px;selection-background-color:{sel};selection-color:{ink};outline:none;padding:4px}}
-    QPlainTextEdit{{padding:14px}}
+    QTableWidget,QPlainTextEdit,QTextEdit{{background:{paper};color:{ink};alternate-background-color:{alt};border:1px solid {line};border-radius:10px;selection-background-color:{sel};selection-color:{ink};outline:none;padding:4px}}
+    QPlainTextEdit,QTextEdit{{padding:12px}}
+    QMessageBox{{background:{paper}}}
+    QMessageBox QTextEdit,QMessageBox QPlainTextEdit{{background:#ffffff;color:#142c3d;border:1px solid #cfdae5;border-radius:6px;padding:7px;selection-background-color:#ccece6;selection-color:#142c3d}}
+    QAbstractSpinBox{{background:{paper};color:{ink};border:1px solid {line};padding:5px}}
     QHeaderView::section{{background:{alt};color:{muted};border:none;padding:9px}}
     QHeaderView,QTableCornerButton::section{{background:{paper};border:0}}
     QProgressBar{{border:none;background:{tag};border-radius:2px}}QProgressBar::chunk{{background:#0caa91;border-radius:2px}}
-    QToolTip{{background:{ink};color:{paper};padding:6px;border:none}}
+    QToolTip{{background:{paper};color:{ink};padding:6px;border:1px solid {line}}}
     QScrollBar:vertical{{background:{alt};width:10px}}
     QScrollBar::handle:vertical{{background:{line};border-radius:4px;min-height:28px}}
     QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{{height:0}}

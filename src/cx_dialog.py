@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 import core as c
 import cx_plan as cx
 import handoff
-from appearance import button, label, mark, panel, recolor_buttons
+from appearance import button, label, mark, panel, recolor_buttons, set_details
 from cx_backup_ui import CodexBackups
 from cx_selection import Selection
 from handoff_ui import DesktopReview, detail_lines, has_work
@@ -409,6 +409,9 @@ class CodexDialog(QDialog):
                 lines.append("Codex 扫描失败，本次不会传输 Codex。")
             details.extend(detail_lines(p, actions))
         lines.append(f"Codex 已选 {len(picks)} 项，共 {len(jobs)} 次传输。")
+        forks = sum(bool(job.get("fork")) for job in jobs)
+        if forks:
+            lines.append(f"将用最新版本覆盖 {forks} 条分叉对话的旧版，覆盖前备份 14 天。")
         if hidden:
             lines.append(f"包含筛选隐藏的 {hidden} 项。")
         if sides:
@@ -437,16 +440,17 @@ class CodexDialog(QDialog):
                 f"将备份后删除以下 {len(deletes)} 个文件，完整名单见详情。\n"
                 + "\n".join(deletes[:3])
             )
-        details.extend(
-            f"{self.selection.actions[i]} · {r['project'] or r['kind']} · {r['title']}"
-            for i, r, _ in picks
-        )
+        for i, row, selected in picks:
+            action = self.selection.actions[i]
+            if any(job.get("fork") for job in selected):
+                action += "（新版覆盖旧版）"
+            details.append(f"{action} · {row['project'] or row['kind']} · {row['title']}")
         prompt = QMessageBox(self)
         prompt.setTextFormat(Qt.PlainText)
         prompt.setWindowTitle("确认同步")
         prompt.setIcon(
             QMessageBox.Warning
-            if deletes or any(j["kind"] == "memory" for j in jobs)
+            if deletes or forks or any(j["kind"] == "memory" for j in jobs)
             else QMessageBox.Question
         )
         prompt.setText(
@@ -454,7 +458,7 @@ class CodexDialog(QDialog):
         )
         prompt.setInformativeText("\n".join(lines))
         if details:
-            prompt.setDetailedText("\n".join(details))
+            set_details(prompt, "\n".join(details))
         ok = prompt.addButton("确认同步并删除" if deletes else "确认同步", QMessageBox.AcceptRole)
         prompt.setDefaultButton(prompt.addButton("取消", QMessageBox.RejectRole))
         prompt.exec()

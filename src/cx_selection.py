@@ -67,7 +67,6 @@ class Selection(QWidget):
                 "全部方向  ▾",
                 "台式机 → 笔记本",
                 "笔记本 → 台式机",
-                "双方各保留两份",
                 "待选方向",
                 "跳过",
             ]
@@ -85,9 +84,7 @@ class Selection(QWidget):
         tree = self.tree = QTreeWidget()
         layout.addWidget(tree, 1)
         tree.setHeaderLabels(["项目 / 内容", "最近更新", "会话大小", "差异", "同步方向"])
-        tree.headerItem().setToolTip(
-            2, "源会话文件大小，分叉时为两份文件之和。实际传输量可能不同。"
-        )
+        tree.headerItem().setToolTip(2, "显示来源对话的文件大小。实际传输量可能不同。")
         tree.setStyleSheet("QTreeWidget::item {height: 40px}")
         tree.setIndentation(18)
         tree.setUniformRowHeights(True)

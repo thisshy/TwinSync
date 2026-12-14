@@ -123,6 +123,32 @@ def digest_file(p):
     return c.hashfile(p)
 
 
+def skill_allowlist(state):
+    path = c.path(state, "codex-skill-allowlist.json")
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    ensure(
+        isinstance(data, list) and all(isinstance(name, str) and name for name in data),
+        "本机技能同步名单格式有误",
+    )
+    return [name.casefold() for name in data]
+
+
+def skill_allowed(key, allowed):
+    return (
+        allowed is None or not key.startswith("skills/") or key.split("/")[1].casefold() in allowed
+    )
+
+
+def check_skills(state, items):
+    if any(key.startswith("skills/") for key in items):
+        allowed = skill_allowlist(state)
+        ensure(
+            all(skill_allowed(key, allowed) for key in items), "技能不在本机同步名单中，请重新扫描"
+        )
+
+
 def rules_inventory(home, flags):
     return {k: digest_file(safe(home, k)) for k in enumerate_files(home, flags)}
 
@@ -250,6 +276,8 @@ class Store:
     def cx_scan(self, flags, now):
         ensure(self.home.is_dir(), "未找到本机 Codex 数据目录")
         out = {"running": ch.running(), "files": rules_inventory(self.home, flags)}
+        if "skills" in flags:
+            out["skill_allowlist"] = skill_allowlist(self.state)
         if "chats" in flags:
             out.update(ch.catalog(self.home, now))
         if "memory" in flags:
@@ -300,6 +328,7 @@ class Store:
             elif kind == "memory":
                 export_memory(self.home, z, job["src"], root)
             elif kind == "files":
+                check_skills(self.state, job["items"])
                 for k, (sha, _) in job["items"].items():
                     f = safe(self.home, k)
                     ensure(digest_file(f) == sha, "设置文件已变化，请重新扫描")
@@ -327,7 +356,11 @@ class Store:
                 c.prune_codex_backups(self.state)
             self.backup = c.path(
                 self.state,
-                c.CODEX_BACKUP_DIR + "/" + time.strftime("%Y%m%d-%H%M%S") + "-" + str(time.time_ns()),
+                c.CODEX_BACKUP_DIR
+                + "/"
+                + time.strftime("%Y%m%d-%H%M%S")
+                + "-"
+                + str(time.time_ns()),
             )
             self.backup.mkdir(parents=True, exist_ok=False)
             backups.initialize(self.backup, undo)
@@ -412,6 +445,7 @@ class Store:
                     after = backups.chat_snapshot(self.home, uid)[0]
                     backups.record(self.backup, "chats", {uid: [before, after]})
             elif job["kind"] == "files":
+                check_skills(self.state, job["items"])
                 self.import_files(job["items"], z)
                 backups.record(
                     self.backup,

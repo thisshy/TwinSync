@@ -145,8 +145,37 @@ def latest_owner(state):
     return identity(*owner) if owner else ""
 
 
+def update_order(a, b):
+    """Compare last updates at the finest resolution available on both devices."""
+    x, y = a["stamp"][0], b["stamp"][0]
+    if not all(isinstance(v, int) and v > 0 for v in (x, y)):
+        x, y = a["date"], b["date"]
+    return (x > y) - (x < y)
+
+
+def validate_fork(job):
+    src, dst = job["src"], job["dst"]
+    ensure(
+        job["src_id"] == job["dest_id"] and dst and not job.get("offset"),
+        "分叉覆盖必须对应同一条已有对话",
+    )
+    ensure(
+        src["owner"] == dst["owner"] and src["project"].casefold() == dst["project"].casefold(),
+        "分叉对话的账号或项目不一致",
+    )
+    ensure(update_order(src, dst) > 0, "来源并非更新的对话，已停止覆盖")
+    hashes = job["fork"]
+    ensure(
+        hashes["src"] != hashes["dst"]
+        and all(re.fullmatch("[a-f0-9]{64}", hashes[k]) for k in ("src", "dst")),
+        "分叉对话缺少有效的校验信息",
+    )
+
+
 def validate_destination(home, job):
     require_idle()
+    if job.get("fork"):
+        validate_fork(job)
     with (
         closing(ro(home, STATE)) as state,
         closing(ro(home, HISTORY)) as hist,
@@ -415,6 +444,9 @@ def export_chat(home, job, z):
                 out.write(chunk[max(0, prefix - n) :])
             n += len(chunk)
     ensure(n > prefix, "会话没有新增内容")
+    if job.get("fork"):
+        validate_fork(job)
+        ensure(sha.hexdigest() == job["fork"]["src"], "来源对话内容已变化，请重新扫描")
     z.writestr(
         "metadata",
         json.dumps(
@@ -497,7 +529,15 @@ def import_chat(home, job, z):
         "对话尚未结束",
     )
     offset = job.get("offset", 0)
-    ensure(bool(f) == bool(offset), "不能覆盖非增量对话")
+    fork = job.get("fork")
+    if fork:
+        validate_fork(job)
+        ensure(
+            h["updated_at_ms"] == job["src"]["stamp"][0] and h["updated_at"] == job["src"]["date"],
+            "来源对话更新时间已变化",
+        )
+        ensure(meta["hash"] == fork["src"], "来源对话与扫描结果不符")
+    ensure(bool(f) == bool(offset or fork), "不能覆盖未确认的对话")
     if not f:
         stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime(h["created_at"]))
         rel = (
@@ -544,7 +584,7 @@ def import_chat(home, job, z):
                 pm = projects(conn, ui)
                 key = match(job["src"]["project"], pm)
                 old = conn.execute("SELECT * FROM threads WHERE id=?", (uid,)).fetchone()
-                ensure(bool(old) == bool(offset), "目标对话已变化")
+                ensure(bool(old) == bool(offset or fork), "目标对话已变化")
                 if old:
                     ensure(
                         eligible(old, int(time.time()) - DAYS * 86400)
@@ -552,13 +592,20 @@ def import_chat(home, job, z):
                         "目标对话已变化",
                     )
                     ensure(membership(old, ui, pm) == job["dst"]["project"], "目标项目已变化")
-                    old_turns = {
-                        t[0]
-                        for t in conn.execute(
-                            "SELECT turn_id FROM history.thread_turns WHERE thread_id=?", (uid,)
-                        )
-                    }
-                    ensure(old_turns <= {t["turn_id"] for t in turns}, "对话发生分叉")
+                    if fork:
+                        ensure(old["updated_at"] == job["dst"]["date"], "目标对话更新时间已变化")
+                        digest = hashlib.sha256()
+                        for block in log_blocks(f, uid, uid):
+                            digest.update(block)
+                        ensure(digest.hexdigest() == fork["dst"], "目标对话内容已变化，请重新扫描")
+                    else:
+                        old_turns = {
+                            t[0]
+                            for t in conn.execute(
+                                "SELECT turn_id FROM history.thread_turns WHERE thread_id=?", (uid,)
+                            )
+                        }
+                        ensure(old_turns <= {t["turn_id"] for t in turns}, "对话发生分叉")
                     for col in (
                         "cwd",
                         "name",
@@ -578,8 +625,6 @@ def import_chat(home, job, z):
                         section_entered_at_ms=None,
                         is_pinned=0,
                     )
-                    if job.get("branch"):
-                        h["name"] = job["src"]["title"] + "（" + job["branch"] + "）"
                 h["project_id"] = pm[key]["server"] if key else None
                 h["rollout_path"] = str(f).removesuffix(".zst")
                 if old:
