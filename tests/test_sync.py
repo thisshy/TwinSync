@@ -171,7 +171,7 @@ class Integration(unittest.TestCase):
         self.s.apply(plan, False)
         self.assertFalse((self.d / "123.jpg").exists())
         self.assertEqual((self.d / "文件.txt").read_text(), "newer")
-        self.assertTrue(list((self.d / "state" / "backups").rglob("文件.txt")))
+        self.assertFalse((self.d / "state" / "backups").exists())
         (self.l / "文件.txt").write_text("third")
         plan = self.s.scan("files", ["."])
         (self.d / "文件.txt").write_text("fourth")
@@ -279,7 +279,7 @@ class Integration(unittest.TestCase):
         self.assertEqual((self.b / "tie.png").read_bytes(), b"B")
         self.assertEqual(self.s.scan("files", [self.r])["conf"], [self.r + "/tie.png"])
         for root in (self.d, self.l):
-            self.assertEqual(len(list((root / "state" / "backups").rglob("*.png"))), 1)
+            self.assertFalse((root / "state" / "backups").exists())
 
     def test_latest_stale_timestamp(self):
         for name in ("source.png", "target.png"):

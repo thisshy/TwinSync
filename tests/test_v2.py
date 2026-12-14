@@ -55,12 +55,19 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(p["deleted"], [self.key])
         return p
 
-    def test_delete_and_restore_backup(self):
+    def test_delete_without_snapshot_and_recover_legacy_file(self):
         p = self.deleted()
         self.assertFalse(self.s.resolve(p, {self.key: "remove"})[1])
         self.assertFalse((self.d / self.key).exists())
         self.assertNotIn(self.key, c.base_get())
-        folder, key, n = c.backup_items()[0]
+        self.assertFalse((c.STATE / "backups").exists())
+        import time
+
+        folder, key = time.strftime("%Y%m%d-%H%M%S"), self.key
+        source = c.STATE / "backups" / folder / key
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"current")
+        self.assertTrue(c.has_legacy_backups("backups"))
         c.recover(folder, key, c.recovery_plan(folder, key))
         self.assertEqual((self.d / key).read_bytes(), b"current")
         (self.d / key).write_bytes(b"next")
@@ -69,7 +76,7 @@ class Upgrade(unittest.TestCase):
         with self.assertRaises(ValueError):
             c.recover(folder, key, expected)
         c.recover(folder, key, c.recovery_plan(folder, key))
-        self.assertEqual(len(c.backup_items()), 2)
+        self.assertEqual(len(c.backup_items()), 1)
         self.assertEqual((self.d / key).read_bytes(), b"current")
 
     def test_restore_missing(self):

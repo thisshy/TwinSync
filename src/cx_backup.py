@@ -22,12 +22,6 @@ INDEX = "restore.json"
 DATABASES = (ch.STATE, ch.HISTORY, ch.UI)
 
 
-def atomic_json(file, data):
-    with tempfile.NamedTemporaryFile("w", dir=file.parent, delete=False, encoding="utf8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(f.name, file)
-
-
 @contextmanager
 def guard(state):
     # Coordinate with the worker without triggering unrelated desktop maintenance.
@@ -148,19 +142,6 @@ def inventory(state):
                     issues.append(f.name + " · " + str(exc))
         batches.sort(key=lambda row: row[1], reverse=True)
         return batches, issues
-
-
-def initialize(root, undo=False):
-    atomic_json(root / INDEX, dict(version=1, chats={}, files={}, memory=None, undo=undo))
-
-
-def record(root, group, pairs):
-    data = index(root)
-    if group == "memory":
-        data[group] = pairs
-    else:
-        data[group].update(pairs)
-    atomic_json(root / INDEX, data)
 
 
 def digest(obj):
@@ -288,21 +269,16 @@ def prepare(store, kind, name):
     return plan
 
 
-def restore_chats(home, root, undo, pairs):
-    # Back up the present indexes first. Replace only the affected thread rows,
-    # leaving unrelated history, project order, sidebar and settings untouched.
-    for name in DATABASES:
-        cs.save_sqlite(home, name, undo / name)
+def restore_chats(home, root, pairs):
+    # Restore only the selected rows and roll back file swaps if the transaction fails.
     stage = {}
+    checked = {}
     with ExitStack() as stack:
         for uid, (before, after) in pairs.items():
             original, source, rows, _ = chat_snapshot(home, uid, root)
             live, target, _, _ = chat_snapshot(home, uid)
             ensure((original, live) == (before, after), "聊天已改变，请重新选择")
-            saved = c.path(undo, target.relative_to(home).as_posix())
-            saved.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(target, saved)
-            ensure(chat_snapshot(home, uid, undo)[0] == after, "恢复前聊天备份校验失败")
+            checked[uid] = c.hashfile(target)
             # Each rollout must inherit from its own sessions/year/month/day directory.
             staged = stack.enter_context(c.staging_dir(target.parent)) / "new"
             shutil.copy2(source, staged)
@@ -312,7 +288,6 @@ def restore_chats(home, root, undo, pairs):
                 "原始备份已改变",
             )
             stage[uid] = (rows, target, staged)
-        record(undo, "chats", {uid: pair[::-1] for uid, pair in pairs.items()})
         ch.require_idle()
         with closing(ch.connect_target(home)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -347,7 +322,7 @@ def restore_chats(home, root, undo, pairs):
                 for uid, (_, target, staged) in stage.items():
                     previous = staged.with_name("old")
                     ensure(
-                        c.hashfile(target) == c.hashfile(undo / target.relative_to(home)),
+                        c.hashfile(target) == checked[uid],
                         "聊天文件发生变化",
                     )
                     os.replace(target, previous)
@@ -368,10 +343,9 @@ def restore(store, plan):
         ensure(plan["details"], "没有可以恢复的项目")
         root = locate(store.state, plan["kind"], plan["name"])
         dest = cs.Store(home, store.state)
-        undo = dest.save_dir(undo=True)
         try:
             if plan["chats"]:
-                restore_chats(home, root, undo, plan["chats"])
+                restore_chats(home, root, plan["chats"])
             if plan["files"]:
                 files = plan["files"]
                 with tempfile.TemporaryFile(dir=store.state) as stream:
@@ -381,17 +355,12 @@ def restore(store, plan):
                     ch.require_idle()
                     with zipfile.ZipFile(stream) as z:
                         dest.import_files(files, z)
-                    record(undo, "files", {k: pair[::-1] for k, pair in files.items() if pair[1]})
             if plan["memory"]:
                 before, after = plan["memory"]
                 with tempfile.TemporaryDirectory(dir=store.state) as tmp:
                     with zipfile.ZipFile(Path(tmp) / "restore.zip", "w") as z:
                         cs.export_memory(c.path(root, "memory-before"), z, before, Path(tmp))
                     with zipfile.ZipFile(Path(tmp) / "restore.zip") as z:
-                        cs.import_memory(home, dict(src=before, dst=after), z, undo)
-                    record(undo, "memory", [digest(after), digest(before)])
+                        cs.import_memory(home, dict(src=before, dst=after), z)
         except Exception as exc:
-            raise RuntimeError(
-                f"恢复中断，部分项目可能已恢复。请检查恢复前备份 {undo.name}。{exc}"
-            ) from exc
-        return undo.name
+            raise RuntimeError(f"恢复中断，部分项目可能已恢复。请重新核对本机内容。{exc}") from exc

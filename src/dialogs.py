@@ -190,10 +190,10 @@ class Backups(QDialog):
         v = QVBoxLayout(self)
         v.setContentsMargins(20, 20, 20, 20)
         v.setSpacing(12)
-        v.addWidget(label("本机备份   ·   保留 15 天", "h"))
+        v.addWidget(label("旧版文件备份   ·   保留 15 天", "h"))
         v.addWidget(
             label(
-                "恢复到本机原路径。若有同名文件，将先备份当前版本。另一台电脑的备份请在对应设备查看。",
+                "仅列出旧版留下的备份，到期自动删除。恢复将直接覆盖本机同名文件。",
                 "small",
             )
         )
@@ -252,7 +252,9 @@ class Backups(QDialog):
         folder, key = item.data(0, Qt.UserRole)
         try:
             expected = c.recovery_plan(folder, key)
-            msg = "先备份并覆盖本机当前文件" if expected[1] else "恢复本机缺失的文件"
+            msg = (
+                "直接覆盖本机当前文件，无法撤销。确认恢复" if expected[1] else "恢复本机缺失的文件"
+            )
             if (
                 QMessageBox.question(
                     self,

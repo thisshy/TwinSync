@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from test_codex import fixture, seed
+from test_cx_backup import legacy_batch
 
 import core as c
 import cx_backup as backup
@@ -76,10 +77,12 @@ class PublishedPermissions(unittest.TestCase):
         now = int(time.time())
         inv = {side: chat.catalog(node.home, now) for side, node in nodes.items()}
         row = plan.chat_plan(nodes, inv, lambda _: None)[0]
-        self.transfer(next(iter(row["choices"].values()))[0])
+        job = next(iter(row["choices"].values()))[0]
+        with legacy_batch(self.dst, job) as batch:
+            self.transfer(job)
         self.assertEqual(protected(target), b"False")
         self.assertNotEqual(target.read_bytes(), original)
-        restore = backup.preview(self.dst, c.CODEX_BACKUP_DIR, self.dst.backup.name)
+        restore = backup.preview(self.dst, c.CODEX_BACKUP_DIR, batch.name)
         backup.restore(self.dst, restore)
         self.assertEqual(target.read_bytes(), original)
         self.assertEqual(protected(target), b"False")

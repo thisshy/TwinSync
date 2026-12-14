@@ -61,7 +61,7 @@ ACTIONS = {
     "laptop": "以笔记本为准",
     "both": "保留两份",
     "restore": "恢复缺失文件",
-    "remove": "同步删除（先备份）",
+    "remove": "同步删除（永久）",
 }
 
 
@@ -177,11 +177,12 @@ class Window(QMainWindow):
         h.addWidget(self.badge)
         h.addSpacing(5)
         self.log = button("历史", "history", "plain")
-        self.vault = button("备份", "backup", "plain")
+        self.vault = button("旧备份", "backup", "plain")
         self.config = button("设置", "settings", "plain")
         self.codex = button("Codex", "branch", "link")
         self.codex.setToolTip("同步最近两周的 Codex 主对话、规则、记忆与自定义技能")
-        self.vault.setToolTip("本机文件备份。聊天与记忆备份在「Codex → 备份」中管理。")
+        self.vault.setVisible(c.has_legacy_backups("backups"))
+        self.vault.setToolTip("仅供恢复旧版留下的文件。新同步直接覆盖。")
         self.codex.clicked.connect(self.open_codex)
         for b in (self.codex, self.log, self.vault, self.config):
             h.addWidget(b)
@@ -290,7 +291,7 @@ class Window(QMainWindow):
         layout.addWidget(self.conf)
         layout.addWidget(
             label(
-                "只执行已勾选且指定处理方式的行。恢复会补回缺失文件，同步删除会先在剩余一端备份。",
+                "只执行已勾选且指定处理方式的行。恢复会补回缺失文件，同步删除会永久删除剩余一端的文件。",
                 "small",
             )
         )
@@ -659,7 +660,7 @@ class Window(QMainWindow):
         for k, s in p["ops"]:
             dst = "laptop" if s == "desktop" else "desktop"
             n = p["files"][s][k][1]
-            self.file_entry(k, s, n, "备份后更新" if k in p["files"][dst] else "新增")
+            self.file_entry(k, s, n, "直接覆盖" if k in p["files"][dst] else "新增")
         for k, d in p["dirs"]:
             self.file_entry(k, "desktop" if d == "laptop" else "laptop", 0, "新建目录")
         self.files.blockSignals(False)
@@ -939,10 +940,10 @@ class Window(QMainWindow):
         prompt.setWindowTitle("确认处理冲突与删除")
         prompt.setIcon(QMessageBox.Warning if deletes else QMessageBox.Question)
         prompt.setText(f"处理所选的 {len(actions)} 个文件？")
-        stats = "覆盖和删除前会先备份，保留 15 天。此操作不执行 Git。"
+        stats = "覆盖或删除后无法撤销。此操作不执行 Git。"
         if deletes:
             stats += (
-                f"\n\n将删除剩余一端的 {len(deletes)} 个文件\n"
+                f"\n\n将永久删除剩余一端的 {len(deletes)} 个文件\n"
                 + "\n".join(deletes[:4])
                 + ("\n完整列表见详情。" if len(deletes) > 4 else "")
             )
@@ -953,7 +954,7 @@ class Window(QMainWindow):
         prompt.setInformativeText(stats)
         set_details(prompt, "\n".join(lines))
         confirm = prompt.addButton(
-            "确认处理并删除" if deletes else "确认处理", QMessageBox.AcceptRole
+            "确认处理并永久删除" if deletes else "确认处理", QMessageBox.AcceptRole
         )
         cancel = prompt.addButton("取消", QMessageBox.RejectRole)
         prompt.setDefaultButton(cancel)
@@ -981,7 +982,7 @@ class Window(QMainWindow):
         if self.need_base:
             msg += "记录内容一致的文件，供以后判断修改和删除。\n"
         if p["files"]:
-            msg += "覆盖前自动备份 15 天，冲突和单边删除会跳过。\n"
+            msg += "直接覆盖旧文件，不留备份。冲突和单边删除会跳过。\n"
         if not p["online"]:
             msg += "另一台电脑未连接，本次只处理本机 Git。\n"
         if self.keynames:

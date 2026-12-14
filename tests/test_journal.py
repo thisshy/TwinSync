@@ -114,7 +114,7 @@ class JournalTests(unittest.TestCase):
         self.assertFalse(self.s.resolve(p, {"file.doc": "both", "gone": "remove"})[1])
         status, items = self.latest()
         self.assertEqual(status, "成功")
-        self.assertEqual([x["kind"] for x in items], ["保存副本", "保留两份", "备份并删除"])
+        self.assertEqual([x["kind"] for x in items], ["保存副本", "保留两份", "同步删除"])
         self.assertIn("笔记本副本", items[0]["name"])
         self.copy.side_effect = ValueError("changed")
         self.assertTrue(self.s.resolve(p, {"file.doc": "laptop"})[1])

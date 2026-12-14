@@ -24,7 +24,7 @@ CHOICES = {
     "laptop": "以笔记本为准",
     "both": "保留两份",
     "restore": "恢复缺失文件",
-    "remove": "备份后同步删除",
+    "remove": "同步删除（永久）",
 }
 
 

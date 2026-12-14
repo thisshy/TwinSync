@@ -58,7 +58,7 @@ class Log:
             "按修改时间",
             "保留两份",
             "恢复文件",
-            "备份并删除",
+            "同步删除",
         ):
             self.items[self.pending.pop(name)] = item
         else:

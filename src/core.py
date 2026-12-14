@@ -631,45 +631,48 @@ def combine(r, head, ff=False):
             git(r, "merge-tree", "--write-tree", "HEAD", head)
         except RuntimeError as e:
             raise ValueError("合并冲突，保留双方提交 " + str(e)) from e
-    protected = {}
-    for k in entries(git(r, "diff", "--no-renames", "--name-only", "-z", cur, head)):
-        if textpath(k):
-            continue
-        p = path(check(r), k)
-        if not p.is_file():
-            continue
-        backup = path(STATE / "backups" / time.strftime("%Y%m%d-%H%M%S") / r, k)
-        backup.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(p, backup)
-        protected[k] = (p, backup, hashfile(backup))
-    git(
-        r,
-        "merge",
-        "--no-overwrite-ignore",
-        "--ff-only" if ff else "--ff",
-        "--no-edit",
-        head,
-        timeout=180,
-    )
-    for k, (p, backup, sha) in protected.items():
-        if not p.exists():
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with p.open("xb") as dst, backup.open("rb") as src:
-                shutil.copyfileobj(src, dst)
-            shutil.copystat(backup, p)
-        elif hashfile(p) != sha:
-            # Leave binary conflicts for the file sync plan.
-            if git(r, "diff", "--name-only", "-z", "HEAD", "--", k):
-                raise ValueError("合并期间文件变化，已备份 " + k)
-            with tempfile.NamedTemporaryFile(
-                dir=p.parent, prefix=".twinsync-", delete=False
-            ) as out:
-                tmp = Path(out.name)
-            try:
-                shutil.copy2(backup, tmp)
-                os.replace(tmp, p)
-            finally:
-                tmp.unlink(missing_ok=True)
+    # Git may touch binary files that belong to the separate file sync plan.
+    # Hold them only while merging, never as retained snapshots.
+    with tempfile.TemporaryDirectory(dir=STATE, prefix=".twinsync-merge-") as tmpdir:
+        protected = {}
+        for k in entries(git(r, "diff", "--no-renames", "--name-only", "-z", cur, head)):
+            if textpath(k):
+                continue
+            p = path(check(r), k)
+            if not p.is_file():
+                continue
+            original = path(Path(tmpdir), k)
+            original.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, original)
+            protected[k] = (p, original, hashfile(original))
+        git(
+            r,
+            "merge",
+            "--no-overwrite-ignore",
+            "--ff-only" if ff else "--ff",
+            "--no-edit",
+            head,
+            timeout=180,
+        )
+        for k, (p, original, sha) in protected.items():
+            if not p.exists():
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with p.open("xb") as dst, original.open("rb") as src:
+                    shutil.copyfileobj(src, dst)
+                shutil.copystat(original, p)
+            elif hashfile(p) != sha:
+                # Leave binary conflicts for the file sync plan.
+                if git(r, "diff", "--name-only", "-z", "HEAD", "--", k):
+                    raise ValueError("合并期间文件已变化，请重新扫描 " + k)
+                with tempfile.NamedTemporaryFile(
+                    dir=p.parent, prefix=".twinsync-", delete=False
+                ) as out:
+                    tmp = Path(out.name)
+                try:
+                    shutil.copy2(original, tmp)
+                    os.replace(tmp, p)
+                finally:
+                    tmp.unlink(missing_ok=True)
     return origin(r)
 
 
@@ -968,17 +971,9 @@ def mkdir(key):
 RESUME_BYTES = 16 * 1024 * 1024
 
 
-def save_previous(key, target, old):
+def check_previous(target, old):
     if not target.is_file() or hashfile(target) != old[0]:
         raise ValueError("目标已修改，跳过操作")
-    at = time.time_ns()
-    folder = time.strftime("%Y%m%d-%H%M%S", time.localtime(at / 1e9)) + "-" + str(at)
-    backup = path(STATE, "backups/" + folder + "/" + key)
-    backup.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(target, backup)
-    if hashfile(backup) != old[0] or hashfile(target) != old[0]:
-        raise ValueError("备份期间目标已变化")
-    return backup
 
 
 def check_absent(key):
@@ -993,11 +988,22 @@ def remove_synced(key, old):
     target = file_target(key, True)
     if target.stat().st_mtime_ns != old[2]:
         raise ValueError("待删除文件已变化，请重扫")
-    save_previous(key, target, old)
+    check_previous(target, old)
     if file_target(key, True) != target or target.stat().st_mtime_ns != old[2]:
         raise ValueError("文件已变化")
     target.unlink()
-    history("已备份后删除 · " + key)
+    history("已同步删除 · " + key)
+
+
+def has_legacy_backups(*folders):
+    for name in folders:
+        try:
+            folder = path(STATE, name)
+            if folder.is_dir() and any(backup_created_ns(p.name) for p in folder.iterdir()):
+                return True
+        except (ValueError, OSError):
+            continue
+    return False
 
 
 def backup_items():
@@ -1137,7 +1143,7 @@ class Stream:
             if self.old is not None:
                 if self.strict_time and target.stat().st_mtime_ns != self.old[2]:
                     raise ValueError("目标修改时间已变化，跳过覆盖，请重新扫描")
-                save_previous(self.key, target, self.old)
+                check_previous(target, self.old)
         os.utime(self.tmp, ns=(self.info[2], self.info[2]))
         if self.key is not None and self.old is None:
             if self.dst.is_file() and equivalent(self.dst, self.info):

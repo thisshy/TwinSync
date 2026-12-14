@@ -126,9 +126,7 @@ def chat_plan(nodes, inv, note):
             job,
             "\n".join(
                 stamps
-                + [
-                    f"保留{LABEL[sender]}的 {new['count']} 轮，覆盖另一端的 {old['count']} 轮。覆盖前自动备份。"
-                ]
+                + [f"保留{LABEL[sender]}的 {new['count']} 轮，覆盖另一端的 {old['count']} 轮。"]
             ),
         )
 
@@ -295,7 +293,7 @@ def _apply(session, plan, jobs, log):
                     if getattr(session, "progress", None):
                         session.progress(sent, meta[0], speed)
                     last = when
-            session.note("接收端备份与校验  " + title)
+            session.note("接收端校验与写入  " + title)
             b.cx_commit(job, meta)
             committed = True
             done += 1

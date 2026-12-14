@@ -129,6 +129,12 @@ class CodexTests(unittest.TestCase):
     def apply(self, p):
         return plan.apply(self.s, p, jobs(p))
 
+    def assert_no_snapshots(self):
+        for node in self.s.nodes.values():
+            for folder in c.CODEX_BACKUP_DIRS:
+                self.assertFalse((node.state / folder).exists())
+            self.assertFalse(list(node.home.rglob(".twinsync-*")))
+
     def test_sidebar_wins_and_ids_are_local(self):
         grouped = seed(self.d, project=True)
         loose = seed(self.l)
@@ -147,6 +153,7 @@ class CodexTests(unittest.TestCase):
         with closing(chat.ro(self.d, chat.UI)) as db:
             self.assertIn(loose, chat.settings(db)[chat.LOOSE])
         self.assertEqual(self.scan()["rows"], [])
+        self.assert_no_snapshots()
 
     def test_inactive_and_archived(self):
         seed(self.d, age=15 * 86400)
@@ -180,7 +187,7 @@ class CodexTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "退出"),
         ):
             self.apply(p)
-        self.assertIsNone(self.s.nodes["laptop"].backup)
+        self.assert_no_snapshots()
         sql(self.d, chat.STATE, "UPDATE threads SET archived=1 WHERE id=?", uid)
         with self.assertRaisesRegex(RuntimeError, "归档"):
             self.apply(p)
@@ -194,7 +201,7 @@ class CodexTests(unittest.TestCase):
         self.apply(p)
         self.assertEqual(self.scan()["rows"], [])
         self.assertEqual(len(sql(self.l, chat.HISTORY, "SELECT * FROM thread_items")), 2)
-        self.assertTrue(list(self.s.nodes["laptop"].backup.rglob("*.zst")))
+        self.assert_no_snapshots()
 
     def test_fork_newer_shorter_overwrites_one_id(self):
         uid = seed(self.l, project=True, lines=("new",), age=400)
@@ -214,14 +221,8 @@ class CodexTests(unittest.TestCase):
             sql(self.d, chat.STATE, "SELECT name,is_pinned,cwd FROM threads"),
             [("local", 1, str(self.d))],
         )
-        from cx_backup import preview, restore
-
-        dest = self.s.nodes["desktop"]
-        self.assertTrue(list(dest.backup.rglob("*.zst")))
-        restore(dest, preview(dest, c.CODEX_BACKUP_DIR, dest.backup.name))
-        self.assertEqual(
-            sql(self.d, chat.HISTORY, "SELECT item FROM thread_items"), [("old",), ("old2",)]
-        )
+        self.assertTrue(list((self.d / "sessions").rglob("*.zst")))
+        self.assert_no_snapshots()
 
     def test_fork_uses_milliseconds_and_skips_ties(self):
         uid = seed(self.d, lines=("D",))
@@ -314,7 +315,7 @@ class CodexTests(unittest.TestCase):
             self.apply(self.scan())
         self.assertFalse(sql(self.l, chat.STATE, "SELECT id FROM threads"))
         self.assertFalse(list((self.l / "sessions").rglob("*.jsonl")))
-        self.assertTrue((self.s.nodes["laptop"].backup / "threads.jsonl").exists())
+        self.assert_no_snapshots()
 
     def test_preferences(self):
         for h in (self.d, self.l):
@@ -352,8 +353,39 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(plan.apply(self.s, p, next(iter(p["rows"][0]["choices"].values()))), 1)
         self.assertEqual(sql(self.l, DBS[0], "SELECT * FROM stage1_outputs"), [("desktop",)])
         self.assertEqual((self.l / MEM[1] / "memo.md").read_text(), "desktop")
-        self.assertEqual(
-            (self.s.nodes["laptop"].backup / "memory-before" / MEM[1] / "memo.md").read_text(),
-            "laptop",
-        )
+        self.assert_no_snapshots()
         self.assertEqual(plan.scan(self.s, ["notes"], "desktop")["rows"], [])
+
+    def test_rules_rollback_on_late_failure(self):
+        import io
+        import zipfile
+
+        dst = self.s.nodes["laptop"]
+        items = {}
+        skill = "skills/test/SKILL.md"
+        with zipfile.ZipFile(io.BytesIO(), "w") as archive:
+            for key in ("AGENTS.md", skill):
+                target = dst.home / key
+                target.parent.mkdir(exist_ok=True, parents=True)
+                target.write_bytes(b"before")
+                old = c.hashfile(target)
+                target.write_bytes(b"after")
+                items[key] = [c.hashfile(target), old]
+                target.write_bytes(b"before")
+                archive.writestr(key, b"after")
+            rename = Path.rename
+
+            def fail_second(path, target):
+                if target == dst.home / skill and path.name == "new":
+                    raise PermissionError("busy")
+                return rename(path, target)
+
+            with patch.object(Path, "rename", fail_second), self.assertRaises(PermissionError):
+                dst.import_files(items, archive)
+            for key in items:
+                self.assertEqual((dst.home / key).read_bytes(), b"before")
+            self.assert_no_snapshots()
+            dst.import_files(items, archive)
+            for key in items:
+                self.assertEqual((dst.home / key).read_bytes(), b"after")
+            self.assert_no_snapshots()

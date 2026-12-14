@@ -1,11 +1,14 @@
 """Only isolated Codex fixtures, no peer connections or real account files."""
 
+import json
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +19,45 @@ import core as c
 import cx_backup as b
 import cx_chats as ch
 import cx_store as cs
+
+
+@contextmanager
+def legacy_batch(store, job):
+    """Model a pre-2.3 batch without relying on the application to create backups."""
+    root = store.state / c.CODEX_BACKUP_DIR / time.strftime("%Y%m%d-%H%M%S")
+    root.parent.mkdir(exist_ok=True)
+    root = next(root.parent.iterdir(), root)
+    root.mkdir(exist_ok=True)
+    idx = root / b.INDEX
+    data = b.index(root) if idx.exists() else dict(version=1, chats={}, files={}, memory=None)
+    home = store.home
+    if job["kind"] == "chat":
+        uid = job["dest_id"]
+        for db in b.DATABASES:
+            cs.save_sqlite(home, db, root / db)
+        before, current, _, _ = b.chat_snapshot(home, uid)
+        saved = root / current.relative_to(home)
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(current, saved)
+        (root / "threads.jsonl").write_text(json.dumps(dict(id=uid, had_original=True)))
+    elif job["kind"] == "files":
+        for key, (new, old) in job["items"].items():
+            if old:
+                saved = root / "preferences" / key
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(home / key, saved)
+                data["files"][key] = [old, new]
+    else:
+        memory = root / "memory-before"
+        for key in cs.MEM:
+            shutil.copytree(home / key, memory / key)
+        for db in cs.DBS:
+            cs.save_sqlite(home, db, memory / db)
+        data["memory"] = [b.digest(job[k]) for k in ("dst", "src")]
+    yield root
+    if job["kind"] == "chat":
+        data["chats"][uid] = [before, b.chat_snapshot(home, uid)[0]]
+    idx.write_text(json.dumps(data), encoding="utf8")
 
 
 class BackupTests(unittest.TestCase):
@@ -34,13 +76,14 @@ class BackupTests(unittest.TestCase):
             self.b.cx_receive()
             while chunk := self.a.cx_pull():
                 self.b.cx_push(chunk)
-            self.b.cx_commit(job, meta)
+            with legacy_batch(self.b, job) as self.batch:
+                self.b.cx_commit(job, meta)
         finally:
             self.a.cx_clear()
             self.b.cx_clear()
 
     def preview(self, folder=None):
-        return b.prepare(self.b, c.CODEX_BACKUP_DIR, folder or self.b.backup.name)
+        return b.prepare(self.b, c.CODEX_BACKUP_DIR, folder or self.batch.name)
 
     def prefs(self):
         files = {}
@@ -65,13 +108,13 @@ class BackupTests(unittest.TestCase):
         self.send(dict(kind="chat", src_id=uid, dest_id=uid, src=a, dst=d, offset=n, prefix=sha))
         return uid
 
-    def test_chat_selective_and_undo(self):
+    def test_old_chat_restores_without_creating_another_batch(self):
         uid = self.chat()
         other = seed(self.home, lines=("unrelated",))
         prev = b.chat_snapshot(self.home, other)[0]
         plan = self.preview()
         self.assertIn(uid, plan["chats"])
-        undo = b.restore(self.b, plan)
+        b.restore(self.b, plan)
 
         def rows():
             return sql(
@@ -80,9 +123,7 @@ class BackupTests(unittest.TestCase):
 
         self.assertEqual(rows(), [("hello",)])
         self.assertEqual(b.chat_snapshot(self.home, other)[0], prev)
-        b.restore(self.b, self.preview(undo))
-        self.assertEqual(rows(), [("hello",), ("there",)])
-        self.assertEqual(b.chat_snapshot(self.home, other)[0], prev)
+        self.assertEqual(list(self.batch.parent.iterdir()), [self.batch])
 
     def test_later_progress(self):
         uid = self.chat()
@@ -111,18 +152,16 @@ class BackupTests(unittest.TestCase):
         rule.write_text("later")
         plan = self.preview()
         self.assertEqual(len(plan["files"]), 2)
-        undo = b.restore(self.b, plan)
+        b.restore(self.b, plan)
         self.assertEqual(rule.read_text(), "later")
         for k in list(keys)[1:]:
             self.assertEqual((self.home / k).read_text(), "dst")
-        b.restore(self.b, self.preview(undo))
-        for k in list(keys)[1:]:
-            self.assertEqual((self.home / k).read_text(), "src")
+        self.assertEqual(list(self.batch.parent.iterdir()), [self.batch])
 
     def test_legacy(self):
         uid = self.chat()
         self.prefs()
-        (self.b.backup / b.INDEX).unlink()
+        (self.batch / b.INDEX).unlink()
         plan = self.preview()
         self.assertTrue(plan["legacy"])
         b.restore(self.b, plan)
@@ -138,10 +177,9 @@ class BackupTests(unittest.TestCase):
                 sql(s.home, db, "INSERT INTO stage1_outputs VALUES(?)", s.home.name)
         expected = cs.memory_manifest(self.home)
         self.send(dict(kind="memory", src=cs.memory_manifest(self.a.home), dst=expected))
-        undo = b.restore(self.b, self.preview())
+        b.restore(self.b, self.preview())
         self.assertEqual(cs.memory_manifest(self.home), expected)
-        b.restore(self.b, self.preview(undo))
-        self.assertEqual(cs.memory_manifest(self.home), cs.memory_manifest(self.a.home))
+        self.assertEqual(list(self.batch.parent.iterdir()), [self.batch])
 
     def test_offline_tamper_lock(self):
         self.prefs()
@@ -153,7 +191,7 @@ class BackupTests(unittest.TestCase):
             b.restore(self.b, plan)
         with b.guard(self.state), self.assertRaisesRegex(RuntimeError, "同步任务"):
             b.restore(self.b, plan)
-        (self.b.backup / "preferences" / "AGENTS.md").write_text("damaged")
+        (self.batch / "preferences" / "AGENTS.md").write_text("damaged")
         with self.assertRaisesRegex(ValueError, "校验"):
             b.restore(self.b, plan)
         with self.assertRaises(ValueError):
@@ -162,8 +200,8 @@ class BackupTests(unittest.TestCase):
 
     def test_expiration(self):
         self.prefs()
-        old = self.b.backup.with_name("20240101-000000")
-        self.b.backup.rename(old)
+        old = self.batch.with_name("20240101-000000")
+        self.batch.rename(old)
         old_setting = self.state / "codex-retention.json"
         old_setting.write_text('{"days": 6}', encoding="utf8")
         boundary = c.backup_created_ns(old.name) + 14 * 86400 * 10**9
@@ -202,8 +240,8 @@ class BackupTests(unittest.TestCase):
 
     def test_cleanup_retries_busy_batch(self):
         self.prefs()
-        old = self.b.backup.with_name("20240101-000000")
-        self.b.backup.rename(old)
+        old = self.batch.with_name("20240101-000000")
+        self.batch.rename(old)
         with patch.object(c.shutil, "rmtree", side_effect=PermissionError("busy")):
             data, issues = b.inventory(self.state)
         self.assertTrue(issues)
@@ -216,8 +254,8 @@ class BackupTests(unittest.TestCase):
 
     def test_startup_cleans_both_roots_and_keeps_lock(self):
         self.prefs()
-        old = self.b.backup.with_name("20240101-000000")
-        self.b.backup.rename(old)
+        old = self.batch.with_name("20240101-000000")
+        self.batch.rename(old)
         (old / b.INDEX).chmod(stat.S_IREAD)
         prior = self.state / "codex-expired" / old.name
         prior.mkdir(parents=True)
@@ -237,7 +275,7 @@ class BackupTests(unittest.TestCase):
 
     def test_cleanup_skips_junctions_and_ordinary_backups(self):
         self.prefs()
-        old = self.b.backup.with_name("20240101-000000")
+        old = self.batch.with_name("20240101-000000")
         old.mkdir()
         ordinary = self.state / "backups" / old.name
         ordinary.mkdir(parents=True)
@@ -252,14 +290,14 @@ class BackupTests(unittest.TestCase):
         self.assertTrue(issues)
         self.assertTrue(link.is_dir())
         self.assertTrue(ordinary.is_dir())
-        self.assertEqual([entry[1] for entry in data], [self.b.backup.name])
+        self.assertEqual([entry[1] for entry in data], [self.batch.name])
         self.assertEqual((self.home / "AGENTS.md").read_text(), "src")
 
     def test_shorter_legacy_setting_does_not_delete_recent_batch(self):
         self.prefs()
-        folder = self.state / "codex-expired" / self.b.backup.name
+        folder = self.state / "codex-expired" / self.batch.name
         folder.parent.mkdir()
-        self.b.backup.rename(folder)
+        self.batch.rename(folder)
         data, issues = b.inventory(self.state)
         self.assertFalse(issues)
         self.assertEqual(data[0][1], folder.name)

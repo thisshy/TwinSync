@@ -85,9 +85,10 @@ class CodexDialog(QDialog):
         )
         self.route = label("", "small")
         head.addWidget(self.route)
-        self.backup = button("备份", "backup", "plain")
+        self.backup = button("旧备份", "backup", "plain")
         self.backup.clicked.connect(self.backups)
         head.addWidget(self.backup)
+        self.backup.setVisible(c.has_legacy_backups(*c.CODEX_BACKUP_DIRS))
         self.scan = button("扫描差异", "scan")
         self.scan.clicked.connect(self.preview)
         head.addWidget(self.scan)
@@ -409,9 +410,10 @@ class CodexDialog(QDialog):
                 lines.append("Codex 扫描失败，本次不会传输 Codex。")
             details.extend(detail_lines(p, actions))
         lines.append(f"Codex 已选 {len(picks)} 项，共 {len(jobs)} 次传输。")
+        lines.append("直接覆盖接收端旧版本，不留备份。")
         forks = sum(bool(job.get("fork")) for job in jobs)
         if forks:
-            lines.append(f"将用最新版本覆盖 {forks} 条分叉对话的旧版，覆盖前备份 14 天。")
+            lines.append(f"将用最新版本覆盖 {forks} 条分叉对话的旧版。")
         if hidden:
             lines.append(f"包含筛选隐藏的 {hidden} 项。")
         if sides:
@@ -437,8 +439,7 @@ class CodexDialog(QDialog):
         ]
         if deletes:
             lines.append(
-                f"将备份后删除以下 {len(deletes)} 个文件，完整名单见详情。\n"
-                + "\n".join(deletes[:3])
+                f"将永久删除以下 {len(deletes)} 个文件，完整名单见详情。\n" + "\n".join(deletes[:3])
             )
         for i, row, selected in picks:
             action = self.selection.actions[i]
@@ -459,7 +460,9 @@ class CodexDialog(QDialog):
         prompt.setInformativeText("\n".join(lines))
         if details:
             set_details(prompt, "\n".join(details))
-        ok = prompt.addButton("确认同步并删除" if deletes else "确认同步", QMessageBox.AcceptRole)
+        ok = prompt.addButton(
+            "确认同步并永久删除" if deletes else "确认同步", QMessageBox.AcceptRole
+        )
         prompt.setDefaultButton(prompt.addButton("取消", QMessageBox.RejectRole))
         prompt.exec()
         if prompt.clickedButton() == ok:

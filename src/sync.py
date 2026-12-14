@@ -276,7 +276,7 @@ class Session:
             self.note(f"处理冲突 {i}/{len(choices)} · {key}")
             action = {
                 "restore": "恢复文件",
-                "remove": "备份并删除",
+                "remove": "同步删除",
                 "both": "保留两份",
                 "latest": "按修改时间",
             }.get(method, "解决冲突")
@@ -291,7 +291,7 @@ class Session:
                     if method == "remove":
                         self.nodes[src].remove_synced(key, files[src][key])
                         db.base_remove(key)
-                        result.append("✓ 已备份并删除 · " + LABEL[src] + " · " + key)
+                        result.append("✓ 已同步删除 · " + LABEL[src] + " · " + key)
                         log.add(action, key, direction)
                         journal.legacy(result[-1])
                         continue

@@ -8,9 +8,8 @@ import shutil
 import sqlite3
 import stat
 import tempfile
-import time
 import zipfile
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import core as c
@@ -185,7 +184,7 @@ def export_memory(home, z, expected, folder):
     ensure(memory_manifest(home) == expected, "生成快照时记忆发生变化")
 
 
-def import_memory(home, job, z, backup):
+def import_memory(home, job, z):
     ch.require_idle()
     expected = job["src"]
     ensure(memory_manifest(home) == job["dst"], "接收端记忆已发生变化")
@@ -228,8 +227,6 @@ def import_memory(home, job, z, backup):
                 raise ValueError("记忆目录的 Git 布局不受支持")
         ensure(memory_manifest(home) == job["dst"], "接收端记忆已变化")
         ch.require_idle()
-        save = backup / "memory-before"
-        save.mkdir(parents=True, exist_ok=False)
         previous = staging / "previous"
         previous.mkdir()
         old = []
@@ -239,10 +236,6 @@ def import_memory(home, job, z, backup):
                 current = c.path(home, k)
                 if not current.exists():
                     continue
-                if current.is_dir():
-                    shutil.copytree(current, save / k)
-                else:
-                    shutil.copy2(current, save / k)
                 os.replace(current, previous / k)
                 old.append(k)
             for k in (*MEM, *DBS):
@@ -259,15 +252,13 @@ def import_memory(home, job, z, backup):
 def save_sqlite(home, name, out):
     with closing(ch.ro(home, name)) as source, closing(sqlite3.connect(out)) as dest:
         source.backup(dest)
-        ensure(dest.execute("PRAGMA quick_check").fetchone()[0] == "ok", "本机数据库备份失败")
+        ensure(dest.execute("PRAGMA quick_check").fetchone()[0] == "ok", "导出的记忆数据库校验失败")
 
 
 class Store:
     def __init__(self, home=None, state=None):
         self.home = (home or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")).resolve()
         self.state = state or c.STATE
-        self.backup = None
-        self.have_db = False
         self.temp = None
         self.io = None
         self.receiving = False
@@ -346,116 +337,61 @@ class Store:
     def cx_push(self, data):
         self.io.write(data)
 
-    def save_dir(self, undo=False):
-        if not self.backup:
-            import cx_backup as backups
-
-            # Called with the same local sync lock as normal transfers.
-            if not undo:
-                c.prune_codex_backups(self.state)
-            self.backup = c.path(
-                self.state,
-                c.CODEX_BACKUP_DIR
-                + "/"
-                + time.strftime("%Y%m%d-%H%M%S")
-                + "-"
-                + str(time.time_ns()),
-            )
-            self.backup.mkdir(parents=True, exist_ok=False)
-            backups.initialize(self.backup, undo)
-        return self.backup
-
-    def backup_chat(self, job):
-        root = self.save_dir()
-        if not self.have_db:
-            for name in (ch.STATE, ch.HISTORY, ch.UI):
-                save_sqlite(self.home, name, root / name)
-            self.have_db = True
-        original = ch.single(self.home, job["dest_id"], job["dst"])
-        if original:
-            dest = root / original.relative_to(self.home)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(original, dest)
-        with (root / "threads.jsonl").open("a", encoding="utf8") as log:
-            log.write(json.dumps(dict(id=job["dest_id"], had_original=bool(original))) + "\n")
-
     def import_files(self, items, z):
-        ensure(set(items) == set(z.namelist()), "清单不匹配")
-        folder = self.save_dir() / "preferences"
-        previous = []
-        for k, (sha, old) in items.items():
-            path = safe(self.home, k)
-            ensure(digest_file(path) == old, "接收端文件已变化，请重扫")
-            with z.open(k) as f:
-                ensure(hashlib.file_digest(f, "sha256").hexdigest() == sha, "文件校验失败")
-        try:
-            for k, (sha, old) in items.items():
-                p = safe(self.home, k)
-                p.parent.mkdir(parents=True, exist_ok=True)
-                if old:
-                    dest = c.path(folder, k)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(p, dest)
-                    ensure(c.hashfile(dest) == old, "备份失败")
-                with tempfile.NamedTemporaryFile(
-                    dir=p.parent, delete=False, prefix=".twinsync-"
-                ) as out:
-                    tmp = Path(out.name)
-                    with z.open(k) as inp:
-                        shutil.copyfileobj(inp, out)
-                try:
-                    ensure(c.hashfile(tmp) == sha and digest_file(p) == old, "文件已变化")
-                    if old:
-                        os.replace(tmp, p)
+        ensure(set(items) == set(z.namelist()) and len(items) == len(z.namelist()), "清单不匹配")
+        # Verify the entire batch first. Keep originals only until the last rename succeeds.
+        with ExitStack() as stack:
+            staged = []
+            for key, (sha, old) in items.items():
+                target = safe(self.home, key)
+                ensure(digest_file(target) == old, "接收端文件已变化，请重扫")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                folder = stack.enter_context(c.staging_dir(target.parent))
+                incoming = folder / "new"
+                with z.open(key) as inp, incoming.open("xb") as out:
+                    shutil.copyfileobj(inp, out)
+                ensure(c.hashfile(incoming) == sha, "文件校验失败")
+                staged.append((key, target, incoming, old, sha))
+            applied = []
+            try:
+                for key, target, incoming, old, sha in staged:
+                    ensure(
+                        safe(self.home, key) == target and digest_file(target) == old,
+                        "接收端文件已变化，请重扫",
+                    )
+                    previous = incoming.with_name("old")
+                    if old is not None:
+                        target.rename(previous)
+                    try:
+                        incoming.rename(target)
+                    except BaseException:
+                        if previous.exists() and not target.exists():
+                            previous.rename(target)
+                        raise
+                    applied.append((target, previous, sha))
+            except BaseException:
+                for target, previous, sha in reversed(applied):
+                    if digest_file(target) != sha:
+                        continue
+                    if previous.exists():
+                        os.replace(previous, target)
                     else:
-                        tmp.rename(p)
-                    previous.append((p, k, old, sha))
-                finally:
-                    tmp.unlink(missing_ok=True)
-        except BaseException:
-            for p, k, old, sha in reversed(previous):
-                if digest_file(p) != sha:
-                    continue
-                if old:
-                    shutil.copy2(folder / k, p)
-                else:
-                    p.unlink()
-            raise
+                        target.unlink()
+                raise
 
     def cx_commit(self, job, meta):
-        import cx_backup as backups
-
         pack = Path(self.io.name)
         self.io.close()
         ensure([pack.stat().st_size, c.hashfile(pack)] == meta, "传输不完整，未写入")
         with zipfile.ZipFile(pack) as z:
             if job["kind"] == "chat":
                 ch.validate_destination(self.home, job)
-                self.backup_chat(job)
-                uid = job["dest_id"]
-                if job["dst"]:
-                    before = backups.chat_snapshot(self.home, uid, self.backup)[0]
-                    ensure(
-                        before == backups.chat_snapshot(self.home, uid)[0],
-                        "聊天备份与当前版本不一致",
-                    )
                 ch.import_chat(self.home, job, z)
-                if job["dst"]:
-                    after = backups.chat_snapshot(self.home, uid)[0]
-                    backups.record(self.backup, "chats", {uid: [before, after]})
             elif job["kind"] == "files":
                 check_skills(self.state, job["items"])
                 self.import_files(job["items"], z)
-                backups.record(
-                    self.backup,
-                    "files",
-                    {k: [old, new] for k, (new, old) in job["items"].items() if old},
-                )
             elif job["kind"] == "memory":
-                import_memory(self.home, job, z, self.save_dir())
-                backups.record(
-                    self.backup, "memory", [backups.digest(job[k]) for k in ("dst", "src")]
-                )
+                import_memory(self.home, job, z)
             else:
                 raise ValueError("任务类型不支持")
         return True

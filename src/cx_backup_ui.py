@@ -53,7 +53,7 @@ class CodexBackups(QDialog):
         header.addWidget(mark("backup", 2, 40, 23))
         title = QVBoxLayout()
         header.addLayout(title, 1)
-        title.addWidget(label("本机 Codex 备份", "h"))
+        title.addWidget(label("旧版 Codex 备份", "h"))
         self.total = label("", "small")
         title.addWidget(self.total)
         self.refresh = button("刷新", "scan")
@@ -62,7 +62,7 @@ class CodexBackups(QDialog):
         opts, row = panel("toolbar", 14, 10, False)
         v.addWidget(opts)
         row.addWidget(label(f"保留 {c.CODEX_BACKUP_DAYS} 天（两周）", "strong"))
-        hint = label("过期备份将自动永久删除，无法恢复。", "small")
+        hint = label("仅显示旧版留下的备份，过期自动永久删除。", "small")
         hint.setWordWrap(True)
         row.addWidget(hint, 1)
         t = self.table = QTableWidget(0, 4)
@@ -191,7 +191,7 @@ class CodexBackups(QDialog):
             body += "\n旧版备份无法判断同步后是否编辑过。恢复将覆盖所列项目的新进展。"
         if plan["memory"]:
             body += "\n完整记忆将替换两版记忆目录、笔记和数据库。"
-        body += "\n恢复前会单独备份现状。请保持本机 Codex 关闭。"
+        body += "\n恢复将直接覆盖当前版本，无法撤销。请保持本机 Codex 关闭。"
         msg.setInformativeText(body)
         set_details(
             msg, plan["name"] + "\n" + "\n".join(plan["details"] + ["跳过 · " + k for k in skip])
@@ -203,9 +203,9 @@ class CodexBackups(QDialog):
             self.show_status("已取消恢复。")
             return
         self.run(
-            "正在保存当前版本并恢复本机数据…",
+            "正在恢复本机数据…",
             lambda: backups.restore(self.store, plan),
-            lambda batch: self.reload(note="恢复完成。恢复前备份为 " + batch + "。"),
+            lambda _: self.reload(note="恢复完成。"),
         )
 
     def reject(self):
