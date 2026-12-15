@@ -1,11 +1,13 @@
+import threading
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QTimer
+from PySide6.QtCore import QByteArray, QProcess, QSignalBlocker, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QLineEdit, QSizePolicy
 
 import network_info
 from appearance import (
+    Picker,
     apply_theme,
     button,
     icon,
@@ -18,6 +20,7 @@ from appearance import (
 )
 from cx_dialog import CodexDialog
 from dialogs import Backups, Scopes, Settings
+from file_view import GROUP_LIMIT, FileList
 from journal_ui import HistoryDialog
 from overview import Overview, build_stats
 
@@ -32,7 +35,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
-    QComboBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -77,11 +79,13 @@ class Task(QThread):
         super().__init__()
         self.job = job
         self.refresh = refresh
+        self.cancel_event = threading.Event()
 
     def run(self):
         try:
             with Session(self.status.emit) as s:
                 self.route.emit(s.route if isinstance(s.route, str) else "")
+                s.cancel_event = self.cancel_event
                 s.progress = lambda a, b, speed: self.progress.emit((a, b, speed))
                 if self.refresh is None:
                     out = self.job(s)
@@ -90,6 +94,8 @@ class Task(QThread):
                     # operation may also change the trees, so refresh it just once.
                     try:
                         report = self.job(s)
+                    except fc.StopRequested as exc:
+                        report = (["已取消"], [str(exc)])
                     except Exception as e:
                         c.history(traceback.format_exc())
                         report = (["操作中断"], [str(e)])
@@ -145,6 +151,12 @@ class Window(QMainWindow):
         self.resize(1120, 700)
         self.setMinimumSize(955, 630)
         self.prefs = read_prefs()
+        self.carry = None
+        self.last_plan = None
+        self.attempt = None
+        self.last_actions = None
+        self.attempt_actions = None
+        self.started = 0
         if "last" not in self.prefs:
             for entry in reversed(c.history().splitlines()):
                 if "  文件传输 " in entry and entry[:4].isdecimal():
@@ -163,8 +175,8 @@ class Window(QMainWindow):
         w.setObjectName("canvas")
         self.setCentralWidget(w)
         v = QVBoxLayout(w)
-        v.setContentsMargins(23, 15, 23, 13)
-        v.setSpacing(9)
+        v.setContentsMargins(20, 13, 20, 11)
+        v.setSpacing(8)
         h = QHBoxLayout()
         v.addLayout(h)
         h.setSpacing(10)
@@ -189,7 +201,7 @@ class Window(QMainWindow):
             h.addWidget(b)
         tools, bar = panel("toolbar", 10, 9, False)
         v.addWidget(tools)
-        self.mode = QComboBox()
+        self.mode = Picker()
         self.mode.addItems(["全部同步", "仅 Git 仓库", "仅本地文件"])
         self.mode.setCurrentIndex(self.prefs.get("mode", 0))
         self.scope = button("全部目录", "folder")
@@ -225,10 +237,8 @@ class Window(QMainWindow):
         v.addWidget(self.tabs, 1)
         self.overview = Overview(self)
         self.repos = table(["状态", "仓库", "台式机", "笔记本", "远端 main"], 1)
-        self.files = table(["方向", "文件路径", "大小", "操作"], 1)
-        self.files.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.files.setTextElideMode(Qt.ElideMiddle)
-        self.files.itemChanged.connect(self.count_files)
+        self.files = FileList()
+        self.files.changed.connect(self.count_files)
         self.filePane = QWidget()
         layout = QVBoxLayout(self.filePane)
         layout.setContentsMargins(0, 10, 0, 0)
@@ -238,16 +248,27 @@ class Window(QMainWindow):
         self.search.setPlaceholderText("搜索文件名、路径或扩展名")
         self.search.setClearButtonEnabled(True)
         rowbar.addWidget(self.search, 1)
-        self.direction = QComboBox()
+        self.direction = Picker()
         self.direction.addItems(["全部方向", "台式机 → 笔记本", "笔记本 → 台式机"])
-        self.kind = QComboBox()
+        self.kind = Picker()
         self.kind.addItems(["所有类型", "图片", "文档", "代码与文本", "其他", "目录"])
-        self.weight = QComboBox()
+        self.weight = Picker()
         self.weight.addItems(["所有大小", "< 1 MB", "1 – 100 MB", "≥ 100 MB"])
         for b in (self.direction, self.kind, self.weight):
             rowbar.addWidget(b)
             b.currentIndexChanged.connect(self.filter_files)
         self.search.textChanged.connect(self.filter_files)
+        self.group = QCheckBox("按目录")
+        self.group.setToolTip("按所在目录分组，组内可整体勾选")
+        self.group.clicked.connect(self.regroup)
+        self.fold = button("收起全部")
+        self.fold.clicked.connect(self.fold_all)
+        rowbar.addWidget(self.group)
+        rowbar.addWidget(self.fold)
+        self.find_key = QShortcut(QKeySequence.Find, self)
+        self.find_key.activated.connect(self.focus_search)
+        self.refresh_key = QShortcut(QKeySequence("F5"), self)
+        self.refresh_key.activated.connect(self.preview)
         for name, on in [("全选可见", True), ("取消可见", False)]:
             b = button(name)
             b.clicked.connect(lambda _, check=on: self.tick_visible(check))
@@ -262,7 +283,7 @@ class Window(QMainWindow):
         self.conf.itemChanged.connect(self.count_choices)
         self.conf.setTextElideMode(Qt.ElideMiddle)
         self.conf.verticalHeader().setDefaultSectionSize(53)
-        self.conf.horizontalHeader().setSectionResizeMode(4, QHeaderView.Fixed)
+        self.conf.horizontalHeader().setSectionResizeMode(4, QHeaderView.Interactive)
         self.conf.setColumnWidth(4, 204)
         self.confPane = QWidget()
         layout = QVBoxLayout(self.confPane)
@@ -276,7 +297,7 @@ class Window(QMainWindow):
         self.select_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self.select_shortcut.activated.connect(lambda: self.check_conflicts(True))
         tools.addWidget(self.select_conf)
-        self.batch = QComboBox()
+        self.batch = Picker()
         for key, name in ACTIONS.items():
             self.batch.addItem(name, key)
         tools.addWidget(self.batch)
@@ -304,9 +325,23 @@ class Window(QMainWindow):
             self.tabs.addTab(tab, t)
         self.bar = QProgressBar()
         self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(4)
+        self.bar.setFixedHeight(7)
         v.addWidget(self.bar)
         self.bar.hide()
+        self.outcome, feedback = panel("stripe", 8, 10, False)
+        self.result_text = label("", "strong")
+        self.result_text.setWordWrap(True)
+        feedback.addWidget(self.result_text, 1)
+        self.retry = button("重试未完成项", "sync")
+        self.retry.clicked.connect(self.retry_failed)
+        feedback.addWidget(self.retry)
+        see = button("查看详情", "", "link")
+        see.clicked.connect(lambda: self.tabs.setCurrentIndex(4))
+        feedback.addWidget(see)
+        hide = button("完成")
+        hide.clicked.connect(self.outcome.hide)
+        feedback.addWidget(hide)
+        v.addWidget(self.outcome)
         h = QHBoxLayout()
         v.addLayout(h)
         self.status = label("", "small")
@@ -315,6 +350,11 @@ class Window(QMainWindow):
         h.addWidget(self.status, 1)
         self.rate = label("", "small")
         h.addWidget(self.rate)
+        self.stop = button("取消同步")
+        self.stop.setToolTip("安全停止后续操作。正在写入的文件或仓库将先完成当前步骤。")
+        self.stop.clicked.connect(self.stop_transfer)
+        self.stop.hide()
+        h.addWidget(self.stop)
         self.device = label("本机  " + LABEL[c.SIDE], "small")
         h.addSpacing(10)
         h.addWidget(self.device)
@@ -335,6 +375,7 @@ class Window(QMainWindow):
         self.pulse.setInterval(30000)
         self.pulse.timeout.connect(self.check_connection)
         apply_theme(self, self.prefs.get("dark", False))
+        self.restore_layout()
         self.reset()
 
     def boot(self):
@@ -407,7 +448,17 @@ class Window(QMainWindow):
         )
 
     def remember(self):
-        self.prefs.update(mode=self.mode.currentIndex(), scope=self.selection)
+        self.prefs.update(
+            mode=self.mode.currentIndex(),
+            scope=self.selection,
+            geometry=bytes(self.saveGeometry().toBase64()).decode(),
+            columns={
+                name + str(col): view.columnWidth(col)
+                for name, view, cols in self.resizable()
+                for col in cols
+            },
+            order=[self.files.sort_col, self.files.reverse],
+        )
         try:
             write_prefs(self.prefs)
         except OSError as e:
@@ -426,6 +477,10 @@ class Window(QMainWindow):
         self.go.setEnabled(False)
         self.picks = {}
         self.fix.setEnabled(False)
+        self.retry.hide()
+        self.outcome.hide()
+        self.fold.hide()
+        self.files.clear_plan()
         self.needs_git = self.need_base = False
         self.keys.setEnabled(not self.busy)
         self.private.setVisible(self.keys.isChecked())
@@ -443,6 +498,7 @@ class Window(QMainWindow):
         self.summary.setText("扫描后可查看同步方向和文件清单，确认后才会传输或提交。")
         self.status.setText("桌面目录  " + str(c.ROOT))
         self.flag.clear()
+        self.summary.setToolTip("")
         self.overview.display()
         self.recent.setText("上次同步  " + self.prefs.get("last", "暂无记录"))
         self.tabs.setCurrentIndex(0)
@@ -464,6 +520,8 @@ class Window(QMainWindow):
             self.keys.setChecked(dlg.keys.isChecked())
             self.set_online(self.online)
             self.overview.display(self.plan, self.states if self.plan else {})
+            if self.plan:
+                self.files.rebuild()
 
     def open_codex(self, switch=False):
         if self.busy:
@@ -506,6 +564,11 @@ class Window(QMainWindow):
         if self.busy:
             return
         self.report = None
+        self.outcome.hide()
+        self.started = time.monotonic()
+        self.stop.setVisible(refresh is not None)
+        self.stop.setEnabled(True)
+        self.stop.setText("取消同步")
         self.busy = True
         self.bar.show()
         self.bar.setRange(0, 0)
@@ -523,6 +586,7 @@ class Window(QMainWindow):
             self.confPane,
         ):
             b.setEnabled(False)
+        self.summary.setToolTip("")
         self.summary.setText("正在扫描所选目录…" if refresh is None else "正在执行已确认的操作…")
         self.flag.clear()
         self.task = Task(job, refresh)
@@ -537,6 +601,21 @@ class Window(QMainWindow):
     def show_progress(self, msg):
         self.status.setText(("自动复查 · " if self.report is not None else "") + msg[:110])
         self.status.setToolTip(msg)
+        if (
+            self.report is None
+            and self.task.refresh is not None
+            and not self.task.cancel_event.is_set()
+        ):
+            if msg.startswith("传输 "):
+                self.status.setText("正在传输文件…")
+            from PySide6.QtGui import QFontMetrics
+
+            self.summary.setText(
+                QFontMetrics(self.summary.font()).elidedText(
+                    msg, Qt.ElideMiddle, max(460, self.width() - 260)
+                )
+            )
+            self.summary.setToolTip(msg)
 
     def transfer_progress(self, values):
         current, total, speed = values
@@ -546,10 +625,14 @@ class Window(QMainWindow):
         self.bar.setValue(min(1000, int(1000 * current / total)))
         seconds = max(0, int((total - current) / speed)) if speed else 0
         left = f"   ·   预计 {seconds // 60} 分 {seconds % 60} 秒" if speed else ""
-        self.rate.setText(f"{current / total:.0%}   ·   {size(speed)}/s" + left)
+        self.rate.setText(
+            f"{current / total:.0%}    {size(current)} / {size(total)}   ·   {size(speed)}/s" + left
+        )
 
     def action_result(self, report):
         self.report = report
+        self.stop.hide()
+        self.elapsed = time.monotonic() - self.started
         result, failed = report
         self.reset()
         self.tabs.setCurrentIndex(4)
@@ -563,6 +646,7 @@ class Window(QMainWindow):
         self.task.wait()
         self.busy = False
         self.bar.hide()
+        self.stop.hide()
         self.rate.clear()
         for b in (
             self.keys,
@@ -592,6 +676,7 @@ class Window(QMainWindow):
     def preview(self):
         if self.busy:
             return
+        self.capture_checks()
         self.remember()
         args = (
             ["all", "git", "files"][self.mode.currentIndex()],
@@ -603,10 +688,16 @@ class Window(QMainWindow):
         self.start(lambda session: session.scan(*args), self.display)
 
     def display(self, p):
+        saved = self.carry
+        self.carry = None
+        if saved and saved[:2] != (p.get("mode"), p.get("selected")):
+            saved = None
         self.plan = p
         self.folders = p["folders"]
         self.picks = {}
         self.states = {}
+        self.outcome.hide()
+        self.retry.hide()
         self.known_dirs = sorted(set(self.known_dirs) | set(p.get("tree", [])))
         self.set_online(p["online"])
         for t in (self.repos, self.files, self.conf):
@@ -658,25 +749,25 @@ class Window(QMainWindow):
             )
         self.needs_git = any(x not in ("已对齐", "需处理") for x in self.states.values())
         self.need_base = any(p.get("base", {}).get(k) != v for k, v in p["equal"].items())
-        for old, new, side in p.get("moves", ()):
-            update = fc.changed(p, old, new, side)
-            n = p["files"][side][new][1] if update else 0
-            self.file_entry(new, side, n, fc.action(p, old, new, side))
-            i = self.files.rowCount() - 1
-            path = self.files.item(i, 1)
-            path.setText("  " + old + "  →  " + new)
-            path.setToolTip(old + "  →  " + new)
-            if update:
-                self.files.item(i, 2).setToolTip("传输新版，校验成功后移除旧路径")
-            else:
-                self.files.item(i, 2).setText("  无需传输  ")
-                self.files.item(i, 2).setToolTip("接收端直接改名或移动，无需传输文件内容")
-        for k, s in p["ops"]:
-            dst = "laptop" if s == "desktop" else "desktop"
-            n = p["files"][s][k][1]
-            self.file_entry(k, s, n, "直接覆盖" if k in p["files"][dst] else "新增")
-        for k, d in p["dirs"]:
-            self.file_entry(k, "desktop" if d == "laptop" else "laptop", 0, "新建目录")
+        n = len(p["ops"]) + len(p["dirs"]) + len(p.get("moves", ()))
+        group = self.prefs.get("grouped", n >= GROUP_LIMIT)
+        self.group.setChecked(group)
+        self.files.load(p, group)
+        self.fold.setVisible(bool(group and n))
+        self.fold.setText(
+            "展开全部"
+            if self.files.groups and set(self.files.groups) <= self.files.collapsed
+            else "收起全部"
+        )
+        if saved:
+            for i, data in self.files.entries():
+                if saved[2].get(data[0]) is False:
+                    self.files.item(i, 0).setCheckState(Qt.Unchecked)
+            with QSignalBlocker(self.search):
+                self.search.setText(saved[4])
+            for b, idx in zip((self.direction, self.kind, self.weight), saved[3]):
+                with QSignalBlocker(b):
+                    b.setCurrentIndex(idx)
         self.files.blockSignals(False)
         self.files.setUpdatesEnabled(True)
         self.conf.blockSignals(True)
@@ -692,7 +783,7 @@ class Window(QMainWindow):
                     return stamp + "\n  " + size(info[1]) + " · " + info[0][:7]
 
                 row(self.conf, tag, k, desc("desktop"), desc("laptop"), "")
-                pick = QComboBox()
+                pick = Picker()
                 i = self.conf.rowCount() - 1
                 self.conf.item(i, 0).setCheckState(Qt.Unchecked)
                 self.conf.item(i, 0).setForeground(self.conflict_color(tag == "单边删除"))
@@ -716,14 +807,14 @@ class Window(QMainWindow):
                     side = "desktop" if k in p["files"]["desktop"] else "laptop"
                     cell = self.conf.item(i, 0)
                     cell.setText("  删除 · " + LABEL[side] + "  ")
-                    cell.setCheckState(Qt.Checked)
+                    cell.setCheckState(Qt.Unchecked if saved and k in saved[6] else Qt.Checked)
                 pick.currentIndexChanged.connect(lambda _, key=k, i=i: self.choice_changed(key, i))
         self.conf.blockSignals(False)
         self.count_choices()
         self.info.setPlainText(
             "\n".join(lines + self.keynames) or "没有待处理的 Git 修改或扫描提示。"
         )
-        for i, n in ((1, self.files.rowCount()), (2, self.conf.rowCount()), (3, len(p["git"]))):
+        for i, n in ((1, len(self.files.rows)), (2, self.conf.rowCount()), (3, len(p["git"]))):
             self.tabs.setTabText(i, f"{TABS[i]}  {n}")
         self.overview.display(p, self.states)
         self.filter_files()
@@ -743,21 +834,7 @@ class Window(QMainWindow):
             self.flag.setPixmap(icon("check", "#" + tone()[0]).pixmap(20, 20))
         else:
             self.flag.setPixmap(icon("sync", "#" + tone()[0]).pixmap(20, 20))
-            transfers = fc.transfers(p)
-            where = (
-                [f"{LABEL[s]}发出 {sum(1 for _, src in transfers if src == s)} 个" for s in LABEL]
-                if transfers
-                else []
-            )
-            if p["dirs"]:
-                where.append(f"新建 {len(p['dirs'])} 个目录")
-            if p.get("moves"):
-                where.append(f"改名或移动 {len(p['moves'])} 项")
-            if proposed:
-                where.append(f"待删除 {len(proposed)} 项")
-            if p["conf"] or len(p["deleted"]) > len(proposed):
-                where.append("其余冲突需核对")
-            self.summary.setText("    ·    ".join(where) or "请核对 Git 变更后再同步。")
+            self.count_files()
         self.tabs.setCurrentIndex(
             1
             if self.files.rowCount()
@@ -769,74 +846,30 @@ class Window(QMainWindow):
             if p["errors"]
             else 0
         )
-
-    def file_entry(self, key, side, n, action):
-        folder = action == "新建目录"
-        dst = "laptop" if side == "desktop" else "desktop"
-        ext = Path(key).suffix.lower()
-        kind = (
-            5
-            if folder
-            else 1
-            if ext in (".jpg", ".jpeg", ".webp", ".png", ".svg", ".gif", ".tiff", ".bmp")
-            else 2
-            if ext in (".docx", ".pptx", ".xlsx", ".pdf", ".doc", ".ppt", ".xls", ".odt")
-            else 3
-            if c.textpath(key)
-            else 4
-        )
-        row(
-            self.files,
-            LABEL[side] + " → " + LABEL[dst],
-            key + ("/" if folder else ""),
-            "—" if folder else size(n),
-            action,
-        )
-        i = self.files.rowCount() - 1
-        check = self.files.item(i, 0)
-        check.setData(Qt.UserRole, (key, side, n, kind))
-        check.setCheckState(Qt.Checked)
-        self.files.item(i, 1).setIcon(
-            icon(
-                {1: "picture", 5: "folder", 3: "branch"}.get(kind, "file"),
-                "#" + tone({1: 1, 2: 3, 3: 2}.get(kind, 0))[0],
-                16,
-            )
-        )
+        if saved:
+            self.files.verticalScrollBar().setValue(saved[5])
 
     def filter_files(self):
         if self.files.signalsBlocked():
             return
-        term = self.search.text().casefold().strip()
-        d = self.direction.currentIndex()
-        kind = self.kind.currentIndex()
-        weight = self.weight.currentIndex()
-        for i in range(self.files.rowCount()):
-            k, s, n, t = self.files.item(i, 0).data(Qt.UserRole)
-            match = (
-                term in self.files.item(i, 1).text().casefold()
-                and (not d or s == ("desktop" if d == 1 else "laptop"))
-                and (not kind or kind == t)
-                and (
-                    not weight
-                    or (t != 5 and weight == (1 if n < 2**20 else 2 if n < 100 * 2**20 else 3))
-                )
-            )
-            self.files.setRowHidden(i, not match)
-        self.count_files()
+        filters = (
+            self.search.text().casefold().strip(),
+            self.direction.currentIndex(),
+            self.kind.currentIndex(),
+            self.weight.currentIndex(),
+        )
+        self.fold.setEnabled(not any(filters))
+        self.files.apply_filter(*filters)
 
     def tick_visible(self, on):
-        self.files.blockSignals(True)
-        for i in range(self.files.rowCount()):
-            if not self.files.isRowHidden(i):
-                self.files.item(i, 0).setCheckState(Qt.Checked if on else Qt.Unchecked)
-        self.files.blockSignals(False)
-        self.count_files()
+        self.files.select_rows(
+            [i for i, _ in self.files.entries() if not self.files.isRowHidden(i)], on
+        )
 
     def checked(self):
         return [
-            (i, self.files.item(i, 0).data(Qt.UserRole))
-            for i in range(self.files.rowCount())
+            (i, data)
+            for i, data in self.files.entries()
             if self.files.item(i, 0).checkState() == Qt.Checked
         ]
 
@@ -846,13 +879,48 @@ class Window(QMainWindow):
         items = self.checked()
         hidden = sum(self.files.isRowHidden(i) for i, x in items)
         total = sum(x[2] for i, x in items)
-        hint = f"已选 {len(items)} / {self.files.rowCount()} 项   ·   {size(total)}"
+        hint = f"已选 {len(items)} / {len(self.files.rows)} 项   ·   {size(total)}"
         if hidden:
-            hint += f"   ·   其中 {hidden} 项被筛选隐藏，仍会同步"
+            hint += f"   ·   其中 {hidden} 项被筛选隐藏或折叠，仍会同步"
         removals = self.chosen_deletions()
         if removals:
             hint += f"   ·   另有 {len(removals)} 项永久删除，见「冲突与删除」"
+        if self.needs_git:
+            hint += "   ·   含 Git 同步"
         self.selection_hint.setText(hint)
+        if self.files.grouped:
+            self.fold.setText(
+                "展开全部" if set(self.files.groups) <= self.files.collapsed else "收起全部"
+            )
+        p = self.plan
+        if p.get("online") and p.get("mode") != "git" and "base" in p and not p["errors"]:
+            current = self.selected_plan()
+            self.overview.display(current, self.states)
+            count = len(p["conf"]) + len(p["deleted"])
+            if count:
+                self.metrics[3].setText(f"{len(self.choices())} / {count}")
+                self.metrics[3].setToolTip("已指定处理方式 / 全部冲突与删除")
+            if self.files.rows or p["conf"] or p["deleted"] or self.needs_git:
+                transfers = fc.transfers(current)
+                where = [
+                    f"{LABEL[s]}发出 {sum(1 for _, src in transfers if src == s)} 个"
+                    for s in LABEL
+                    if any(t == s for _, t in transfers)
+                ]
+                if current["dirs"]:
+                    where.append(f"新建目录 {len(current['dirs'])} 项")
+                if current["moves"]:
+                    where.append(f"改名或移动 {len(current['moves'])} 项")
+                if removals:
+                    where.append(f"永久删除 {len(removals)} 项")
+                if p["conf"] or len(p["deleted"]) > len(removals):
+                    where.append("有未处理项")
+                if self.needs_git:
+                    where.append("包含 Git 同步")
+                self.summary.setText("     ·     ".join(where) or "未选择文件")
+        self.selection_hint.setStyleSheet(
+            "color:#c34c32;font-weight:600" if hidden or removals else ""
+        )
         ready = bool(items or removals or self.needs_git or self.need_base)
         self.go.setEnabled(ready and not self.busy)
         self.go.setText(
@@ -982,7 +1050,7 @@ class Window(QMainWindow):
         if confirm_sync(
             self, "确认处理冲突与删除", f"处理所选的 {len(actions)} 个文件？", stats, lines, deletes
         ):
-            self.run_action(p, lambda s: s.resolve(p, actions), False)
+            self.run_action(p, lambda s: s.resolve(p, actions), False, actions)
 
     def apply(self):
         if not self.plan:
@@ -1024,12 +1092,16 @@ class Window(QMainWindow):
         if confirm_sync(self, "确认本次同步", "现在执行所选操作？", msg.strip(), details, deletes):
             self.run_action(p, lambda s: s.apply(p, True), True)
 
-    def run_action(self, plan, job, fetch_remote):
+    def run_action(self, plan, job, fetch_remote, actions=None):
+        self.capture_checks()
+        self.attempt = plan
+        self.attempt_actions = actions
         args = (plan["mode"], list(plan["selected"]), self.keys.isChecked(), fetch_remote)
         self.start(job, self.finished, args)
 
     def finished(self, p):
         result, failed = self.report
+        self.last_plan, self.last_actions = self.attempt, self.attempt_actions
         self.display(p)
         details = self.info.toPlainText()
         report = "操作结果\n" + "\n".join(result + ["未完成 · " + x for x in failed])
@@ -1057,12 +1129,57 @@ class Window(QMainWindow):
                 + ("仅显示剩余差异" if pending else "所选范围已对齐")
                 + "   ·   本次结果见详细记录"
             )
+        error = bool(failed or p["errors"])
+        stopped = self.task.cancel_event.is_set() and bool(failed)
+        duration = (
+            f"{self.elapsed:.1f} 秒"
+            if self.elapsed < 60
+            else f"{int(self.elapsed // 60)} 分 {int(self.elapsed % 60)} 秒"
+        )
+        if error:
+            self.retry.setVisible(bool(self.remaining()))
+            text = (
+                "已取消，已完成项保留"
+                if stopped
+                else "未完成 · " + str((failed or p["errors"])[0])[:82]
+            )
+            self.result_text.setText(text)
+        else:
+            self.retry.hide()
+            plan = self.last_plan
+            if self.last_actions:
+                stats = [f"处理 {len(self.last_actions)} 项"]
+            else:
+                stats = []
+                count = len(fc.transfers(plan))
+                if count:
+                    amount = sum(plan["files"][side][key][1] for key, side in fc.transfers(plan))
+                    stats.append(f"传输 {count} 个文件，{size(amount)}")
+                for tag, title in (
+                    ("moves", "改名或移动"),
+                    ("removals", "删除"),
+                    ("dirs", "新建目录"),
+                ):
+                    if plan.get(tag):
+                        stats.append(f"{title} {len(plan[tag])} 项")
+                if plan["git"]:
+                    stats.append(f"已核对 {len(plan['git'])} 个仓库")
+            data = "".join("    ·    " + x for x in stats)
+            text = "已完成所选操作" if pending else "已复查，所选范围已对齐"
+            self.result_text.setText(f"✓  {text}    ·    {duration}{data}")
+            self.result_text.setToolTip("\n".join(result))
+        fg, bg = tone(3 if error else 0)
+        self.outcome.setStyleSheet(f"QFrame#stripe{{background:#{bg};border-radius:9px}}")
+        self.result_text.setStyleSheet("color:#" + fg)
+        self.outcome.show()
 
     def closeEvent(self, event):
         if self.busy:
             event.ignore()
             self.status.setText("正在处理，请完成后再关闭。")
         else:
+            if self.isVisible() and "--test" not in sys.argv:
+                self.remember()
             self.pulse.stop()
             if self.probe.state() != QProcess.NotRunning:
                 self.probe.kill()
@@ -1071,6 +1188,125 @@ class Window(QMainWindow):
                 self.ping.kill()
                 self.ping.waitForFinished(1000)
             event.accept()
+
+    def retry_failed(self):
+        todo = self.remaining()
+        if not todo or self.busy:
+            return
+        if self.last_actions:
+            with QSignalBlocker(self.conf):
+                for i, (key, b) in enumerate(self.picks.items()):
+                    b.setCurrentIndex(max(0, b.findData(todo.get(key, "skip"))))
+                    self.conf.item(i, 0).setCheckState(Qt.Checked if key in todo else Qt.Unchecked)
+            self.count_choices()
+            self.tabs.setCurrentIndex(2)
+            self.resolve()
+            return
+        details = [fc.describe(todo, *m) for m in todo["moves"]]
+        details.extend(LABEL[s] + " 发出 · " + k for k, s in todo["ops"])
+        details.extend("新建目录 · " + k for k, _ in todo["dirs"])
+        details.extend("Git · " + repo for repo in todo["git"])
+        n = sum(todo["files"][s][k][1] for k, s in fc.transfers(todo))
+        message = f"只处理复查后仍匹配的原选项，共传输 {size(n)}。覆盖不留备份。"
+        if todo["git"]:
+            message += " 本次包含 Git 提交或推送。"
+        if any(x.get("keys") for pair in todo["git"].values() for x in pair.values()):
+            QMessageBox.information(self, "请重新核对", "涉及私有库密钥，请重新扫描并逐项确认。")
+            return
+        if confirm_sync(
+            self,
+            "重试未完成项",
+            "确认重试？",
+            message,
+            details,
+            fc.deletion_list(todo, todo["removals"]),
+        ):
+            self.run_action(todo, lambda session: session.apply(todo, True), True)
+
+    def remaining(self):
+        if not self.last_plan or not self.plan or self.plan["errors"]:
+            return None
+        if self.last_actions:
+            return {
+                k: v
+                for k, v in self.last_actions.items()
+                if k in self.plan["conf"] + self.plan["deleted"]
+                and all(
+                    self.plan["files"][s].get(k) == self.last_plan["files"][s].get(k) for s in LABEL
+                )
+            }
+        todo = fc.retry_plan(self.last_plan, self.plan)
+        return (
+            todo if any(todo.get(k) for k in ("ops", "dirs", "moves", "removals", "git")) else None
+        )
+
+    def capture_checks(self):
+        if not self.plan:
+            return
+        p = self.plan
+        self.carry = (
+            p.get("mode"),
+            p.get("selected"),
+            self.files.checks(),
+            [b.currentIndex() for b in (self.direction, self.kind, self.weight)],
+            self.search.text(),
+            self.files.verticalScrollBar().value(),
+            {
+                k
+                for i, k in enumerate(self.picks)
+                if k in p.get("removals", ()) and self.conf.item(i, 0).checkState() != Qt.Checked
+            },
+        )
+
+    def stop_transfer(self):
+        if not self.busy or self.report is not None:
+            return
+        self.task.cancel_event.set()
+        self.stop.setEnabled(False)
+        self.stop.setText("正在停止…")
+        self.summary.setText("正在安全停止，已完成的操作将保留。")
+
+    def fold_all(self):
+        self.files.toggle_all()
+        self.fold.setText(
+            "展开全部" if set(self.files.groups) <= self.files.collapsed else "收起全部"
+        )
+
+    def regroup(self, on):
+        self.prefs["grouped"] = on
+        self.files.grouped = on
+        self.files.rebuild()
+        self.fold.setVisible(on and bool(self.files.groups))
+        self.fold.setText(
+            "展开全部"
+            if self.files.groups and set(self.files.groups) <= self.files.collapsed
+            else "收起全部"
+        )
+
+    def focus_search(self):
+        if self.busy:
+            return
+        self.tabs.setCurrentIndex(1)
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def resizable(self):
+        return [("files", self.files, (0, 2, 3)), ("conf", self.conf, (4,))]
+
+    def restore_layout(self):
+        geometry = self.prefs.get("geometry")
+        if isinstance(geometry, str):
+            self.restoreGeometry(QByteArray.fromBase64(geometry.encode()))
+        cols = self.prefs.get("columns", {})
+        for name, view, indexes in self.resizable():
+            view.setWordWrap(False)
+            for col in indexes:
+                w = cols.get(name + str(col)) if isinstance(cols, dict) else None
+                if isinstance(w, int) and 78 <= w <= 390:
+                    view.setColumnWidth(col, w)
+        order = self.prefs.get("order")
+        if isinstance(order, list) and len(order) == 2 and order[0] in range(4):
+            self.files.sort_col, self.files.reverse = order
 
 
 if __name__ == "__main__":

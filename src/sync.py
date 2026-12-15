@@ -275,6 +275,7 @@ class Session:
             if method != "both" and key not in files[method]:
                 raise ValueError("所选来源已缺失")
         for i, (key, method) in enumerate(choices.items(), 1):
+            fc.checkpoint(self)
             self.note(f"处理冲突 {i}/{len(choices)} · {key}")
             action = {
                 "restore": "恢复文件",
@@ -372,6 +373,7 @@ class Session:
         skipped = set()
         if allow_git:
             for r, row in plan["git"].items():
+                fc.checkpoint(self)
                 self.note("同步仓库 · " + r)
                 try:
                     h = self.git_sync(r, row)
@@ -387,12 +389,14 @@ class Session:
             if db.base_get() != plan["base"]:
                 raise ValueError("同步记录已改变，请重扫")
             files = plan["files"]
+            fc.checkpoint(self)
             db.base_put(plan["equal"])
             for key in plan["conf"]:
                 log.add("文件冲突", key, "", "保留")
             for key in plan["deleted"]:
                 log.add("单边删除", key, "", "保留")
             for key, side in plan["dirs"]:
+                fc.checkpoint(self)
                 if key.split("/")[0] in skipped:
                     log.add("创建目录", key, journal.FROM[side], "跳过")
                     continue
@@ -403,22 +407,27 @@ class Session:
                     failed.append(key + " · " + str(e))
                     log.add("创建目录", key, journal.FROM[side], "失败")
             done = {}
-            total = sum(files[s][k][1] for k, s in fc.transfers(plan))
+            transfers = fc.transfers(plan)
+            total = sum(files[s][k][1] for k, s in transfers)
             finished = 0
             rate = network_info.Rate()
 
             def progress(position, delta):
+                fc.checkpoint(self)
                 if self.progress:
                     self.progress(finished + position, total, rate.add(delta))
 
             try:
                 for i, (key, side) in enumerate(plan["ops"]):
+                    fc.checkpoint(self)
                     if key.split("/")[0] in skipped:
                         log.add("文件复制", key, journal.TO[side], "跳过")
                         continue
                     dst = "laptop" if side == "desktop" else "desktop"
                     info = files[side][key]
-                    self.note(f"传输 {i + 1}/{len(plan['ops'])} · {key}")
+                    self.note(
+                        f"传输 {i + 1}/{len(transfers)} · {LABEL[side]} → {LABEL[fc.PEER[side]]} · {key}"
+                    )
                     try:
                         copy(
                             self.nodes[side],
@@ -434,6 +443,8 @@ class Session:
                             db.base_put(done)
                             done.clear()
                         log.add("文件复制", key, journal.TO[side])
+                    except fc.StopRequested:
+                        raise
                     except Exception as e:
                         log.add("文件复制", key, journal.TO[side], "失败")
                         if isinstance(e, ConnectionError):
@@ -447,6 +458,9 @@ class Session:
 
         def send_update(old, new, side, src, dst):
             nonlocal finished, ok
+            self.note(
+                f"传输 {ok + 1}/{len(transfers)} · {LABEL[side]} → {LABEL[fc.PEER[side]]} · {new}"
+            )
             self.nodes[side].verify_move(old, new, src)
             copy(
                 self.nodes[side],

@@ -8,6 +8,7 @@ import core as c
 import journal
 from cx_chats import ensure, match, project_hash, update_order, valid_id
 from cx_store import filetype, skill_allowed
+from file_changes import checkpoint
 from network_info import Rate
 from sync import LABEL
 
@@ -84,6 +85,11 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None):
                 choices[LABEL[source] + " → " + LABEL[OTHER[source]]] = [job]
             title = job["src"]["title"] if job else x["title"]
             group = job.get("project", job["src"]["project"]) if job else x["project"]
+            times = [
+                LABEL[s] + "  " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(info["date"]))
+                for s, info in ((side, x), (other, y))
+                if info and info["date"]
+            ]
             results.append(
                 entry(
                     "聊天",
@@ -92,7 +98,7 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None):
                     choices,
                     group or "无项目",
                     max(x["date"], y["date"] if y else 0),
-                    tip=tip or status,
+                    tip="\n".join([tip or status, *times]),
                 )
             )
 
@@ -292,6 +298,7 @@ def _apply(session, plan, jobs, log):
     same_projects = plan.get("same_projects", {})
     done = 0
     for idx, job in enumerate(jobs, 1):
+        checkpoint(session)
         s = job["side"]
         peer = OTHER[s]
         a = nodes[s]
@@ -314,6 +321,7 @@ def _apply(session, plan, jobs, log):
                 rate = Rate()
                 last = 0
                 while sent < meta[0]:
+                    checkpoint(session)
                     block = a.cx_pull()
                     ensure(block, "传输中断")
                     b.cx_push(block)
@@ -328,6 +336,7 @@ def _apply(session, plan, jobs, log):
                             session.progress(sent, meta[0], speed)
                         last = when
                 session.note("接收端校验与写入  " + title)
+                checkpoint(session)
                 b.cx_commit(job, meta)
                 if job.get("reproject_source"):
                     a.cx_project(job)

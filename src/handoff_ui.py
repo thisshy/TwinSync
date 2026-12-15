@@ -5,7 +5,6 @@ import time
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QComboBox,
     QHeaderView,
     QTreeWidget,
     QTreeWidgetItem,
@@ -14,7 +13,8 @@ from PySide6.QtWidgets import (
 )
 
 import file_changes as fc
-from appearance import label, tone
+from appearance import Picker, label, tone
+from file_view import path_lines
 from handoff import pending_git
 from sync import LABEL, latest_source, size
 
@@ -132,7 +132,7 @@ class DesktopReview(QWidget):
                     parent, [k, *[summary(p["files"][s].get(k)) for s in LABEL], ""]
                 )
                 row.setToolTip(0, k)
-                b = QComboBox()
+                b = Picker()
                 for value, name in CHOICES.items():
                     if value != "skip" and (text == "单边删除") != (value in ("remove", "restore")):
                         continue
@@ -151,13 +151,9 @@ class DesktopReview(QWidget):
                 amounts = ["", ""]
                 if fc.changed(p, old, new, side):
                     amounts = [size(p["files"][s][new if s == side else old][1]) for s in LABEL]
+                title, folder = path_lines(new, old)
                 row = QTreeWidgetItem(
-                    parent,
-                    [
-                        old + " → " + new,
-                        *amounts,
-                        fc.action(p, old, new, side) + " · " + desc(side),
-                    ],
+                    parent, [title, *amounts, fc.action(p, old, new, side) + " · " + desc(side)]
                 )
                 row.setToolTip(0, fc.describe(p, old, new, side))
         files = p["ops"]

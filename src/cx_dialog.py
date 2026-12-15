@@ -3,9 +3,9 @@
 import threading
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QDialog,
     QHBoxLayout,
     QPlainTextEdit,
@@ -18,7 +18,7 @@ import core as c
 import cx_plan as cx
 import file_changes as fc
 import handoff
-from appearance import button, label, mark, panel, recolor_buttons
+from appearance import Picker, button, label, mark, panel, recolor_buttons
 from cx_backup_ui import CodexBackups
 from cx_selection import Selection
 from handoff_ui import DesktopReview, detail_lines, has_work
@@ -114,9 +114,9 @@ class CodexDialog(QDialog):
             b.toggled.connect(self.reset)
         opts.addStretch()
         opts.addWidget(label("完整记忆", "small"))
-        self.memory = QComboBox()
+        self.memory = Picker()
         for text, value in [
-            ("不同步  ▾", ""),
+            ("不同步", ""),
             ("台式机 → 笔记本", "desktop"),
             ("笔记本 → 台式机", "laptop"),
         ]:
@@ -175,6 +175,10 @@ class CodexDialog(QDialog):
         self.close_button = button("关闭")
         self.close_button.clicked.connect(self.reject)
         foot.addWidget(self.close_button)
+        self.refresh_key = QShortcut(QKeySequence("F5"), self)
+        self.refresh_key.activated.connect(self.preview)
+        self.find_key = QShortcut(QKeySequence.Find, self)
+        self.find_key.activated.connect(self.focus_search)
         recolor_buttons(self)
         self.reset()
         if switch:
@@ -189,6 +193,7 @@ class CodexDialog(QDialog):
         self.reset()
 
     def reset(self):
+        self.highlight(False)
         self.snapshot = None
         self.go.setEnabled(False)
         self.selection.clear()
@@ -251,6 +256,7 @@ class CodexDialog(QDialog):
         else:
             text += "    ·    执行前将再次核对"
         self.status.setText(text)
+        self.highlight(bool(need))
 
     def show_plan(self, snap):
         self.snapshot = snap
@@ -306,8 +312,10 @@ class CodexDialog(QDialog):
         self.stop.hide()
 
     def waiting(self, text):
-        self.stop.setVisible(bool(text))
-        self.stop.setEnabled(bool(text))
+        self.highlight(bool(text))
+        self.stop.setText("取消等待" if text else "取消同步")
+        self.stop.show()
+        self.stop.setEnabled(not self.cancel.is_set())
         if text:
             self.summary.setText("等待 Codex 退出    ·    尚未开始写入")
             self.status.setText(text)
@@ -317,18 +325,21 @@ class CodexDialog(QDialog):
     def cancel_wait(self):
         self.cancel.set()
         self.stop.setEnabled(False)
-        self.status.setText("正在取消等待…")
+        self.status.setText("正在安全停止，已完成的操作将保留。")
 
     def transfer(self, data):
         n, total, speed = data
         if total:
             self.progress.setRange(0, 1000)
             self.progress.setValue(min(1000, int(1000 * n / total)))
+            eta = f"   ·   预计剩余 {int((total - n) / speed)} 秒" if speed and total > n else ""
             self.status.setText(
                 f"已传输 {size(n)} / {size(total)}    ·    {n / total:.1%}    ·    {size(speed)}/s"
+                + eta
             )
 
     def run(self, func, applying):
+        self.highlight(False)
         self.set_busy(True)
         self.cancel = threading.Event()
         self.summary.setText("正在核对执行条件…" if applying else "正在读取两台电脑的差异…")
@@ -369,6 +380,8 @@ class CodexDialog(QDialog):
         if value["after"]:
             self.show_plan(value["after"])
         self.summary.setText(handoff.report(value))
+        if value["errors"]:
+            self.highlight(True)
         self.messages = list(dict.fromkeys(value["errors"] + value["notes"] + self.messages))
         self.details.setVisible(bool(self.messages))
         if self.messages:
@@ -462,3 +475,22 @@ class CodexDialog(QDialog):
             event.ignore()
         else:
             event.accept()
+
+    def highlight(self, active):
+        if active:
+            from appearance import tone
+
+            fg, bg = tone(3)
+            self.status.setStyleSheet(
+                f"color:#{fg};background:#{bg};padding:7px 10px;border-radius:6px;font-weight:600"
+            )
+        else:
+            self.status.setStyleSheet("")
+
+    def focus_search(self):
+        if self.busy:
+            return
+        if self.switch:
+            self.tabs.setCurrentIndex(1)
+        self.selection.find.setFocus()
+        self.selection.find.selectAll()

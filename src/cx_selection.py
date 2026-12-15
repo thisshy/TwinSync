@@ -1,12 +1,12 @@
 """Grouped Codex scan results. All choices refer to the original plan indices."""
 
 import time
+from datetime import date, timedelta
 from html import escape
 
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QComboBox,
     QHBoxLayout,
     QHeaderView,
     QLineEdit,
@@ -16,11 +16,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from appearance import button, label, tone
+from appearance import Picker, button, label, tone
 from sync import LABEL, size
 
 
 def group_name(row):
+    if row["kind"] == "聊天" and not row["choices"]:
+        return "暂时跳过"
     if row["kind"] != "聊天":
         return row["kind"]
     project = row["project"]
@@ -30,7 +32,13 @@ def group_name(row):
 def chat_meta(row, action):
     stamp = time.localtime(row["date"]) if row["date"] else None
     when = time.strftime("%m-%d %H:%M", stamp) if stamp else "—"
+    if stamp:
+        age = date.today() - date(*stamp[:3])
+        if age in (timedelta(), timedelta(days=1)):
+            when = ("今天 " if age.days == 0 else "昨天 ") + time.strftime("%H:%M", stamp)
     notes = [time.strftime("%Y-%m-%d %H:%M", stamp)] if stamp else []
+    if row["kind"] == "聊天" and row["project"]:
+        notes.append(row["project"])
     jobs = row["choices"].get(action, []) if row["kind"] == "聊天" else []
     amount = "—"
     if jobs and jobs[0].get("project_only"):
@@ -61,17 +69,11 @@ class Selection(QWidget):
         self.find.setPlaceholderText("搜索项目、对话标题或文件名")
         self.find.textChanged.connect(self.filter_rows)
         filters.addWidget(self.find, 1)
-        self.kind = QComboBox()
-        self.kind.addItems(["全部类型  ▾", "聊天", "规则", "技能", "记忆笔记", "完整记忆"])
-        self.direction = QComboBox()
+        self.kind = Picker()
+        self.kind.addItems(["全部类型", "聊天", "规则", "技能", "记忆笔记", "完整记忆"])
+        self.direction = Picker()
         self.direction.addItems(
-            [
-                "全部方向  ▾",
-                "台式机 → 笔记本",
-                "笔记本 → 台式机",
-                "待选方向",
-                "跳过",
-            ]
+            ["全部方向", "台式机 → 笔记本", "笔记本 → 台式机", "待选方向", "跳过"]
         )
         for combo in (self.kind, self.direction):
             combo.currentIndexChanged.connect(self.filter_rows)
@@ -83,6 +85,10 @@ class Selection(QWidget):
             b.setToolTip("仅操作展开且符合筛选条件的条目。全选时跳过完整记忆和未指定方向的冲突。")
             filters.addWidget(b)
 
+        self.fold = button("收起全部")
+        self.fold.setAutoDefault(False)
+        self.fold.clicked.connect(self.toggle_all)
+        filters.addWidget(self.fold)
         tree = self.tree = QTreeWidget()
         layout.addWidget(tree, 1)
         tree.setHeaderLabels(["项目 / 内容", "最近更新", "会话大小", "差异", "同步方向"])
@@ -99,6 +105,8 @@ class Selection(QWidget):
             tree.setColumnWidth(column, width)
         tree.itemClicked.connect(self._toggle_group)
         tree.itemChanged.connect(self._update_counts)
+        tree.itemExpanded.connect(self.fold_label)
+        tree.itemCollapsed.connect(self.fold_label)
         self.empty = label("没有符合筛选条件的条目", "sub")
         self.empty.setAlignment(Qt.AlignCenter)
         QVBoxLayout(tree.viewport()).addWidget(self.empty)
@@ -139,6 +147,14 @@ class Selection(QWidget):
                     group.setFont(0, font)
                     self.groups[name] = group
                 self._add_row(i, row, self.groups[name])
+            if "暂时跳过" in self.groups:
+                last = self.groups["暂时跳过"]
+                self.tree.addTopLevelItem(
+                    self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(last))
+                )
+                last.setFirstColumnSpanned(True)
+                last.setExpanded(False)
+        self.fold_label()
         self.filter_rows()
 
     def _add_row(self, i, row, group):
@@ -163,16 +179,19 @@ class Selection(QWidget):
             item.setToolTip(col, tooltip)
         warn = len(opts) > 1 or row["kind"] == "完整记忆"
         ink = QColor("#" + tone(4 if not opts else 3 if warn else 0)[0])
-        item.setForeground(3, ink)
-        item.setForeground(4, ink)
+        moving = row["kind"] == "聊天" and any(
+            "project" in j for jobs in opts.values() for j in jobs
+        )
+        item.setForeground(3, QColor("#" + tone(2)[0]) if moving else ink)
+        item.setForeground(4, QColor("#" + tone(1)[0]) if action.startswith("笔记本") else ink)
         if action:
             checked = row["checked"] and row["kind"] != "完整记忆"
             item.setCheckState(0, Qt.Checked if checked else Qt.Unchecked)
         else:
             item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
         if len(opts) > 1:
-            combo = QComboBox()
-            combo.addItem("跳过，选择方向  ▾")
+            combo = Picker()
+            combo.addItem("跳过，选择方向")
             combo.addItems(list(opts))
             combo.currentIndexChanged.connect(lambda index: self._decide(i, index))
             self.tree.setItemWidget(item, 4, combo)
@@ -206,6 +225,9 @@ class Selection(QWidget):
                     and term in self.search_text[i]
                 )
                 self.items[i].setHidden(not match)
+            if (term or self.direction.currentText() == "跳过") and "暂时跳过" in self.groups:
+                self.groups["暂时跳过"].setExpanded(True)
+        self.fold_label()
         self._update_counts()
 
     def _update_counts(self):
@@ -243,3 +265,15 @@ class Selection(QWidget):
 
     def hidden_count(self):
         return sum(self.items[i].isHidden() for i, _, _ in self.selected())
+
+    def toggle_all(self):
+        if any(g.isExpanded() for g in self.groups.values()):
+            self.tree.collapseAll()
+        else:
+            self.tree.expandAll()
+        self.fold_label()
+
+    def fold_label(self, *_):
+        self.fold.setText(
+            "收起全部" if any(g.isExpanded() for g in self.groups.values()) else "展开全部"
+        )

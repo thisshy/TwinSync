@@ -9,6 +9,54 @@ PEER = {"desktop": "laptop", "laptop": "desktop"}
 LABEL = {"desktop": "台式机", "laptop": "笔记本"}
 
 
+def retry_plan(before, after):
+    """Only still-pending approved operations, in the same direction and version."""
+
+    def unchanged(key):
+        return all(
+            before["files"].get(s, {}).get(key) == after["files"].get(s, {}).get(key) for s in PEER
+        )
+
+    def shared(tag):
+        old = {tuple(row) for row in before.get(tag, ())}
+        return [
+            row
+            for row in after.get(tag, ())
+            if tuple(row) in old and all(unchanged(key) for key in row[:-1])
+        ]
+
+    result = dict(after, ops=shared("ops"), dirs=shared("dirs"), moves=shared("moves"), equal={})
+    result["removals"] = [
+        key
+        for key in after.get("removals", ())
+        if key in before.get("removals", ()) and unchanged(key)
+    ]
+    result["git"] = {
+        repo: pair
+        for repo, pair in after["git"].items()
+        if before["git"].get(repo) == pair
+        and any(
+            x.get("changes")
+            or x.get("rules")
+            or x.get("missing")
+            or x.get("head") != pair.get("desktop", pair.get("laptop", {})).get("ref")
+            for x in pair.values()
+        )
+    }
+    return result
+
+
+def checkpoint(session):
+    event = getattr(session, "cancel_event", None)
+    if event is not None and event.is_set() is True:
+        raise StopRequested()
+
+
+class StopRequested(Exception):
+    def __init__(self):
+        super().__init__("同步已取消，已完成的操作保留。")
+
+
 def kind(old, new):
     return "改名" if old.rpartition("/")[0] == new.rpartition("/")[0] else "移动"
 
@@ -190,6 +238,7 @@ def apply_changes(session, plan, log, failed, send_update):
     moved = removed = 0
     if not failed:
         for old, new, side in moves:
+            checkpoint(session)
             peer = PEER[side]
             try:
                 session.note(describe(plan, old, new, side))
@@ -211,12 +260,15 @@ def apply_changes(session, plan, log, failed, send_update):
                 db.base_move(old, new, plan["base"][old], c.comparable(src))
                 moved += 1
                 log.add(action(plan, old, new, side), old + " → " + new, journal.TO[side])
+            except StopRequested:
+                raise
             except Exception as exc:
                 log.add(action(plan, old, new, side), old + " → " + new, journal.TO[side], "失败")
                 if isinstance(exc, ConnectionError):
                     raise
                 failed.append(old + " · " + str(exc))
     if deletes and not failed:
+        checkpoint(session)
         current = db.base_get()
         if not all(k in plan["deleted"] and current.get(k) == plan["base"].get(k) for k in deletes):
             raise ValueError("待删除文件的同步记录已变化，请重扫")

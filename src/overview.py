@@ -1,5 +1,5 @@
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QWidget
 
 import core as c
 import file_changes as fc
@@ -20,16 +20,14 @@ def build_stats(win, layout):
             ("冲突与删除", "alert", 2),
         ]
     ):
-        box, row = panel("card", 10, 11, False)
-        row.addWidget(mark(symbol, n, 34, 19))
-        col = QVBoxLayout()
-        col.setSpacing(0)
-        col.addWidget(label(caption, "small"))
+        box, row = panel("card", 8, 9, False)
+        row.addWidget(mark(symbol, n, 30, 17))
+        row.addWidget(label(caption, "sub"))
+        row.addStretch()
         val = label("—", "num")
         win.metrics.append(val)
-        col.addWidget(val)
-        row.addLayout(col)
-        row.addStretch()
+        row.addWidget(val)
+        row.addSpacing(4)
         h.addWidget(box, 1)
         box.setCursor(Qt.PointingHandCursor)
         box.mousePressEvent = lambda event, t=target: win.tabs.setCurrentIndex(t)
@@ -83,6 +81,7 @@ class Overview(QWidget):
                 v.addWidget(self.git_note)
 
     def display(self, p=None, states=None):
+        self.win.metrics[3].setToolTip("全部冲突与单边删除")
         states = states or {}
         git = sum(tag != "已对齐" for tag in states.values())
         entries = [] if not p else fc.transfers(p)

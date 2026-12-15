@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -21,6 +22,23 @@ from PySide6.QtWidgets import (
 import core as c
 
 PREFS = c.STATE / "preferences.json"
+
+
+class Picker(QComboBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.PointingHandCursor)
+        self.view().setTextElideMode(Qt.ElideMiddle)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor("#" + tone(4)[0]), 1.5, Qt.SolidLine, Qt.RoundCap))
+        x, y = self.width() - 16, self.height() // 2
+        p.drawLine(x - 4, y - 2, x, y + 2)
+        p.drawLine(x, y + 2, x + 4, y - 2)
+        p.end()
 
 
 def read_prefs():
@@ -40,6 +58,7 @@ def write_prefs(settings):
 
 
 SHAPES = {
+    "video": '<rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 8l6 4-6 4z" fill="currentColor" stroke="none"/>',
     "desktop": '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/>',
     "laptop": '<rect x="4" y="4" width="16" height="13" rx="2"/><path d="M2 20h20"/>',
     "history": '<path d="M3 5v5h5M3.5 10a9 9 0 1 1 1.5 7M12 7v5l3 2"/>',
@@ -204,12 +223,12 @@ def apply_theme(win, dark):
         )
         if dark
         else (
-            "#f4f7fa",
+            "#f6f9fb",
             "#ffffff",
             "#142c3d",
-            "#607487",
-            "#dfe6ee",
-            "#f8fafc",
+            "#566e82",
+            "#dfe8ee",
+            "#fbfcfd",
             "#eaf0f5",
             "#007668",
             "#edf8f6",
@@ -244,7 +263,7 @@ def apply_theme(win, dark):
     QFrame#stripe{{background:{alt};border-radius:10px}}
     QLabel{{background:transparent;border:none}}
     QLabel#brand{{font:700 20pt 'Segoe UI';letter-spacing:-1px}}
-    QLabel#num{{font:600 17pt 'Segoe UI'}}
+    QLabel#num{{font:600 15pt 'Segoe UI'}}
     QLabel#count{{font:600 13pt 'Segoe UI'}}
     QLabel#small,QLabel#sub{{color:{muted};font-size:9pt}}
     QLabel#sub{{font-size:10pt}}
@@ -252,15 +271,22 @@ def apply_theme(win, dark):
     QLabel#strong{{font-weight:600}}
     QLabel#ok{{color:{accent};font-weight:600}}
     QLabel#pill{{background:{tag};color:{muted};padding:3px 8px;border-radius:6px;font:600 9pt 'Segoe UI'}}
-    QPushButton,QComboBox,QLineEdit{{background:{paper};border:1px solid {line};border-radius:7px;min-height:20px;padding:7px 13px}}
+    QPushButton,QComboBox,QLineEdit{{background:{paper};border:1px solid {line};border-radius:7px;min-height:20px;padding:6px 11px}}
     QPushButton:hover,QComboBox:hover,QLineEdit:focus{{border-color:{accent};background:{hover}}}
     QPushButton#plain,QPushButton#link{{background:transparent;border:1px solid transparent;padding:6px 10px}}
     QPushButton#plain:hover,QPushButton#link:hover{{background:{tag}}}
     QPushButton#link{{color:{accent};font-weight:600}}
-    QPushButton#primary{{background:#00796a;color:#fff;border:1px solid #00796a;font-weight:600;padding:7px 18px}}
+    QPushButton#primary{{background:#00796a;color:#fff;border:1px solid #00796a;font-weight:600;padding:6px 17px}}
     QPushButton#primary:hover{{background:#006759}}
     QPushButton:disabled,QPushButton#primary:disabled{{background:{tag};color:{weak};border:1px solid {tag}}}
-    QComboBox{{padding-right:24px}}
+    QComboBox{{padding-right:26px}}
+    QComboBox::down-arrow{{image:none;width:0;height:0}}
+    QComboBox QAbstractItemView{{border:1px solid {line};padding:4px}}
+    QComboBox QAbstractItemView::item,QMenu::item{{padding:7px 12px;border-radius:5px}}
+    QMenu{{background:{paper};color:{ink};border:1px solid {line};padding:4px}}
+    QMenu::item:selected,QTableWidget::item:hover:!selected,QTreeWidget::item:hover:!selected{{background:{hover}}}
+    QMenu::item:disabled{{color:{weak}}}
+    QMenu::separator{{height:1px;background:{line};margin:4px 8px}}
     QComboBox::drop-down{{subcontrol-position:center right;width:20px;border:none;margin-right:6px}}
     QComboBox QAbstractItemView,QTreeWidget,QListView{{background:{paper};selection-background-color:{sel};selection-color:{ink};color:{ink};outline:none}}
     QTreeWidget{{border:1px solid {line};border-radius:8px;padding:6px}}
@@ -268,7 +294,7 @@ def apply_theme(win, dark):
     QCheckBox{{spacing:9px}}
     QTabWidget::pane{{border:0;background:transparent}}
     QTabBar{{background:transparent}}
-    QTabBar::tab{{color:{muted};margin-right:15px;padding:10px 12px;border-bottom:3px solid transparent}}
+    QTabBar::tab{{color:{muted};margin-right:15px;padding:8px 12px;border-bottom:3px solid transparent}}
     QTabBar::tab:hover{{color:{ink}}}
     QTabBar::tab:selected{{color:{accent};font-weight:600;border-color:{accent}}}
     QTableWidget,QPlainTextEdit,QTextEdit{{background:{paper};color:{ink};alternate-background-color:{alt};border:1px solid {line};border-radius:10px;selection-background-color:{sel};selection-color:{ink};outline:none;padding:4px}}
@@ -276,7 +302,7 @@ def apply_theme(win, dark):
     QMessageBox{{background:{paper}}}
     QMessageBox QTextEdit,QMessageBox QPlainTextEdit{{background:#ffffff;color:#142c3d;border:1px solid #cfdae5;border-radius:6px;padding:7px;selection-background-color:#ccece6;selection-color:#142c3d}}
     QAbstractSpinBox{{background:{paper};color:{ink};border:1px solid {line};padding:5px}}
-    QHeaderView::section{{background:{alt};color:{muted};border:none;padding:9px}}
+    QHeaderView::section{{background:{tag};color:{ink};font-weight:500;border:none;padding:8px}}
     QHeaderView,QTableCornerButton::section{{background:{paper};border:0}}
     QProgressBar{{border:none;background:{tag};border-radius:2px}}QProgressBar::chunk{{background:#0caa91;border-radius:2px}}
     QToolTip{{background:{paper};color:{ink};padding:6px;border:1px solid {line}}}

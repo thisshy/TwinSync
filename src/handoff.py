@@ -139,6 +139,7 @@ def execute(session, snapshot, jobs, actions, wait, reopen, cancel, notify):
     notify("")
     if cancel.is_set():
         raise Cancelled()
+    session.cancel_event = cancel
     if p:
         ensure(
             session.nodes["desktop"].base_get() == p.get("base", {}),
@@ -170,7 +171,7 @@ def execute(session, snapshot, jobs, actions, wait, reopen, cancel, notify):
             after = None
         if errors:
             log.fail()
-        if reopen and not errors:
+        if reopen and not errors and not cancel.is_set():
             opened = {s for s in required if LABEL[s] in plan["running"]} | seen
             for side in [target] if target else sorted(opened):
                 session.note("正在打开" + LABEL[side] + "的 Codex")
