@@ -349,6 +349,49 @@ def fingerprint(r):
         return dict(error=str(e))
 
 
+def file_identity(p):
+    # File indices belong to a single volume. Use the creation time too, since
+    # a deleted index may be reused. DirEntry.stat() omits file IDs on Windows.
+    st = p.stat(follow_symlinks=False)
+    born = getattr(st, "st_birthtime_ns", 0)
+    if (
+        not st.st_ino
+        or not born
+        or st.st_nlink != 1
+        or st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        return ""
+    return f"{st.st_dev}:{st.st_ino}:{born}"
+
+
+def move_candidates(old_keys, new_keys):
+    """Consult this device's own scan cache. Never compare IDs across computers."""
+    with closing(sqlite3.connect(STATE / "hash.sqlite")) as db:
+
+        def lookup(k):
+            return db.execute(
+                "SELECT i.file_id, c.stamp, c.sha FROM cache c LEFT JOIN file_ids i ON c.k=i.k WHERE c.k=?",
+                (k,),
+            ).fetchone()
+
+        ids, legacy = {}, {}
+        for key in new_keys:
+            row = lookup(key)
+            if row and row[0]:
+                ids.setdefault(row[0], []).append(key)
+                legacy.setdefault(row[1:], []).append(key)
+        matches = {}
+        for key in old_keys:
+            row = lookup(key)
+            if not row:
+                continue
+            # Before 2.6 the cache only stored size, timestamps and the raw SHA-256.
+            names = legacy.get(row[1:]) if row[0] is None else ids.get(row[0])
+            if names:
+                matches[key] = names
+        return matches
+
+
 def file_scan(folders):
     result = {}
     errors = []
@@ -360,6 +403,9 @@ def file_scan(folders):
     db = sqlite3.connect(STATE / "hash.sqlite")
     db.execute("create table if not exists cache(k text primary key, stamp text, sha text)")
     db.execute("create table if not exists comparisons(k text primary key, raw text, norm text)")
+    db.execute("CREATE TABLE IF NOT EXISTS file_ids(k TEXT PRIMARY KEY, file_id TEXT NOT NULL)")
+    known_ids = dict(db.execute("SELECT k,file_id FROM file_ids"))
+    changed_ids = []
     excludes = [s.casefold().strip("/") for s in CONFIG.get("ignore", [])]
 
     def walk(base, rel="", repo=False, whole=False):
@@ -413,6 +459,9 @@ def file_scan(folders):
                         continue
                     if repo and textpath(key):
                         continue
+                    identity = file_identity(p)
+                    if known_ids.get(key) != identity:
+                        changed_ids.append((key, identity))
                     stamp = f"{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
                     row = db.execute(
                         "select sha from cache where k=? and stamp=?", (key, stamp)
@@ -434,6 +483,8 @@ def file_scan(folders):
 
     try:
         walk(ROOT)
+        if changed_ids and not errors:
+            db.executemany("INSERT OR REPLACE INTO file_ids VALUES (?,?)", changed_ids)
         db.commit()
     finally:
         db.close()
@@ -1171,7 +1222,39 @@ class Stream:
         self.io.write(chunk)
         self.digest.update(chunk)
 
-    def finish(self):
+    def publish_move(self, old, previous):
+        if (
+            not self.key
+            or self.old is not None
+            or not self.strict_time
+            or old.casefold() == self.key.casefold()
+        ):
+            raise ValueError("更新路径无效，请重扫")
+        source, dest = _move_paths(old, self.key, previous, True)
+        if dest != self.dst:
+            raise ValueError("移动路径已变化，请重扫")
+        # Publish without overwriting a late arrival. The previous file stays
+        # available until the new path has passed a final on-disk verification.
+        incoming = self.tmp.stat()
+        self.tmp.rename(dest)
+        self.tmp = None
+        try:
+            if file_target(self.key, True) != dest or hashfile(dest) != self.info[0]:
+                raise ValueError("新文件写入校验失败，原文件未变")
+            if file_target(old, True) != source or source.stat().st_mtime_ns != previous[2]:
+                raise ValueError("旧文件已变化，请重扫")
+            check_previous(source, previous)
+            source.unlink()
+        except Exception:
+            if (
+                dest.is_file()
+                and os.path.samestat(dest.stat(), incoming)
+                and hashfile(dest) == self.info[0]
+            ):
+                dest.unlink()
+            raise
+
+    def finish(self, moved_from=None):
         n = self.io.tell()
         self.io.close()
         if n != self.info[1] or self.digest.hexdigest() != self.info[0]:
@@ -1196,7 +1279,9 @@ class Stream:
                     raise ValueError("目标修改时间已变化，跳过覆盖，请重新扫描")
                 check_previous(target, self.old)
         os.utime(self.tmp, ns=(self.info[2], self.info[2]))
-        if self.key is not None and self.old is None:
+        if moved_from is not None:
+            self.publish_move(*moved_from)
+        elif self.key is not None and self.old is None:
             if self.dst.is_file() and equivalent(self.dst, self.info):
                 self.tmp.unlink()
             else:

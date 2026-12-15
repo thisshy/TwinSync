@@ -6,12 +6,13 @@ from core import Stream
 from cx_launch import reopen_codex
 from cx_store import Store
 
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 OPS = {
     fn.__name__: fn
     for fn in (
         c.folders,
         c.file_scan,
+        c.move_candidates,
         c.base_get,
         c.base_put,
         c.repo_info,

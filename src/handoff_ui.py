@@ -63,7 +63,7 @@ def detail_lines(p, actions):
                 lines.append("  " + LABEL[s] + (" 删除 " if sha == "deleted" else " 提交 ") + key)
             if x.get("rules"):
                 lines.append("  " + LABEL[s] + " 更新 .gitignore")
-    lines.extend(fc.describe(*move) for move in p.get("moves", ()))
+    lines.extend(fc.describe(p, *move) for move in p.get("moves", ()))
     lines.extend(desc(s) + " · " + k for k, s in p["ops"])
     lines.extend("新建目录 · " + LABEL[s] + " · " + k for k, s in p["dirs"])
     lines.extend(CHOICES[v] + " · " + k for k, v in actions.items())
@@ -148,10 +148,18 @@ class DesktopReview(QWidget):
         if p.get("moves"):
             parent = self.group("改名与移动", len(p["moves"]), True)
             for old, new, side in p["moves"]:
+                amounts = ["", ""]
+                if fc.changed(p, old, new, side):
+                    amounts = [size(p["files"][s][new if s == side else old][1]) for s in LABEL]
                 row = QTreeWidgetItem(
-                    parent, [old + " → " + new, "", "", fc.kind(old, new) + " · " + desc(side)]
+                    parent,
+                    [
+                        old + " → " + new,
+                        *amounts,
+                        fc.action(p, old, new, side) + " · " + desc(side),
+                    ],
                 )
-                row.setToolTip(0, fc.describe(old, new, side))
+                row.setToolTip(0, fc.describe(p, old, new, side))
         files = p["ops"]
         dirs = p["dirs"]
         if files or dirs:

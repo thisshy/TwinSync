@@ -13,8 +13,23 @@ def kind(old, new):
     return "改名" if old.rpartition("/")[0] == new.rpartition("/")[0] else "移动"
 
 
-def describe(old, new, side):
-    return f"{kind(old, new)} · {LABEL[PEER[side]]} · {old} → {new}"
+def changed(plan, old, new, side):
+    files = plan["files"]
+    return c.comparable(files[side][new]) != c.comparable(files[PEER[side]][old])
+
+
+def action(plan, old, new, side):
+    return kind(old, new) + ("并更新" if changed(plan, old, new, side) else "")
+
+
+def transfers(plan):
+    return list(plan["ops"]) + [
+        (new, side) for old, new, side in plan.get("moves", ()) if changed(plan, old, new, side)
+    ]
+
+
+def describe(plan, old, new, side):
+    return f"{action(plan, old, new, side)} · {LABEL[PEER[side]]} · {old} → {new}"
 
 
 def deletion_list(plan, keys):
@@ -23,7 +38,73 @@ def deletion_list(plan, keys):
     ]
 
 
-def classify(plan):
+def match_edits(plan, nodes, moves, removals, review):
+    """Pair an edited file with its original only on unambiguous evidence."""
+    files, base = plan["files"], plan["base"]
+    candidates = {
+        s: {k for k, t in plan["ops"] if t == s and k not in files[PEER[s]]} for s in PEER
+    }
+    if not any(candidates.values()) and not plan["deleted"]:
+        return
+    targets = {k for k, _ in plan["ops"]} | set(plan["conf"])
+    gone = set()
+    if all(candidates.values()):
+        gone = base.keys() - files["desktop"].keys() - files["laptop"].keys()
+        selected = set(plan.get("selected", ()))
+        if selected:
+            gone = {
+                key
+                for key in gone
+                if any(
+                    key.startswith(folder + "/") or (folder == "." and "/" not in key)
+                    for folder in selected
+                )
+            }
+    links = defaultdict(set)
+    origins = defaultdict(set)
+    for side in PEER:
+        # Include occupied targets and independently renamed peers to catch conflicts.
+        missing = (base.keys() & files[PEER[side]].keys()) - files[side].keys() | gone
+        names = targets & files[side].keys()
+        if not missing or not names:
+            continue
+        for old, news in nodes[side].move_candidates(sorted(missing), sorted(names)).items():
+            if old not in missing or not set(news) <= names:
+                raise ValueError("文件身份记录与本次扫描不一致")
+            for new in news:
+                links[old].add((new, side))
+                origins[new, side].add(old)
+    held = set()
+    exact = {old: new for old, new, _ in moves}
+    removed = set(removals)
+    for old, matches in links.items():
+        if len(matches) == 1:
+            new, side = next(iter(matches))
+            if exact.get(old) == new and len(origins[new, side]) == 1:
+                continue
+            if (
+                old in removed
+                and new in candidates[side]
+                and new not in review
+                and new not in base
+                and len(origins[new, side]) == 1
+                and changed(plan, old, new, side)
+            ):
+                moves.append((old, new, side))
+                held.add(old)
+                continue
+        # A stale cache key that is gone on both sides, without a second rename,
+        # is not evidence for either a deletion or a conflict.
+        if all(old not in files[s] for s in PEER) and len({s for _, s in matches}) == 1:
+            continue
+        held.add(old)
+        if old in exact:
+            review.add(exact[old])
+        review.update(new for new, _ in matches)
+    removals[:] = [key for key in removals if key not in held]
+
+
+def classify(plan, nodes=None):
     """A move needs one disappeared path and one new path on the same side."""
     files = plan["files"]
     base = plan["base"]
@@ -84,18 +165,21 @@ def classify(plan):
             continue
         moves.append((old, new, side))
 
+    if nodes:
+        match_edits(plan, nodes, moves, removals, review)
+
     # A folded name may have collided with a different group discovered later.
     moves = [move for move in moves if move[1] not in review]
     renamed = {old for old, _, _ in moves}
     excluded = {new for _, new, _ in moves} | review
     plan["ops"] = [entry for entry in plan["ops"] if entry[0] not in excluded]
     plan["deleted"] = [k for k in plan["deleted"] if k not in renamed]
-    plan["conf"].extend(sorted(review, key=str.casefold))
+    plan["conf"].extend(sorted(review - set(plan["conf"]), key=str.casefold))
     plan["moves"] = moves
     plan["removals"] = sorted(removals, key=str.casefold)
 
 
-def apply_changes(session, plan, log, failed):
+def apply_changes(session, plan, log, failed, send_update):
     """Run moves locally on the receiving device. Delete only after other work succeeded."""
     moves = plan.get("moves", ())
     deletes = plan.get("removals", ())
@@ -108,23 +192,27 @@ def apply_changes(session, plan, log, failed):
         for old, new, side in moves:
             peer = PEER[side]
             try:
-                session.note(describe(old, new, side))
+                session.note(describe(plan, old, new, side))
                 src, dst = files[side][new], files[peer][old]
                 if (
                     old in files[side]
                     or new in files[peer]
                     or new in plan["base"]
                     or plan["base"].get(old) not in (dst[0], c.comparable(dst))
-                    or c.comparable(src) != c.comparable(dst)
                 ):
                     raise ValueError("移动记录不一致，请重扫")
-                session.nodes[side].verify_move(old, new, src)
-                session.nodes[peer].move_synced(old, new, dst)
+                if changed(plan, old, new, side):
+                    if session.nodes[side].move_candidates([old], [new]) != {old: [new]}:
+                        raise ValueError("改名依据已变化，请重新扫描")
+                    send_update(old, new, side, src, dst)
+                else:
+                    session.nodes[side].verify_move(old, new, src)
+                    session.nodes[peer].move_synced(old, new, dst)
                 db.base_move(old, new, plan["base"][old], c.comparable(src))
                 moved += 1
-                log.add(kind(old, new), old + " → " + new, journal.TO[side])
+                log.add(action(plan, old, new, side), old + " → " + new, journal.TO[side])
             except Exception as exc:
-                log.add(kind(old, new), old + " → " + new, journal.TO[side], "失败")
+                log.add(action(plan, old, new, side), old + " → " + new, journal.TO[side], "失败")
                 if isinstance(exc, ConnectionError):
                     raise
                 failed.append(old + " · " + str(exc))

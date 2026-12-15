@@ -659,13 +659,18 @@ class Window(QMainWindow):
         self.needs_git = any(x not in ("已对齐", "需处理") for x in self.states.values())
         self.need_base = any(p.get("base", {}).get(k) != v for k, v in p["equal"].items())
         for old, new, side in p.get("moves", ()):
-            self.file_entry(new, side, 0, fc.kind(old, new))
+            update = fc.changed(p, old, new, side)
+            n = p["files"][side][new][1] if update else 0
+            self.file_entry(new, side, n, fc.action(p, old, new, side))
             i = self.files.rowCount() - 1
             path = self.files.item(i, 1)
             path.setText("  " + old + "  →  " + new)
             path.setToolTip(old + "  →  " + new)
-            self.files.item(i, 2).setText("  无需传输  ")
-            self.files.item(i, 2).setToolTip("接收端直接改名或移动，无需传输文件内容")
+            if update:
+                self.files.item(i, 2).setToolTip("传输新版，校验成功后移除旧路径")
+            else:
+                self.files.item(i, 2).setText("  无需传输  ")
+                self.files.item(i, 2).setToolTip("接收端直接改名或移动，无需传输文件内容")
         for k, s in p["ops"]:
             dst = "laptop" if s == "desktop" else "desktop"
             n = p["files"][s][k][1]
@@ -738,9 +743,10 @@ class Window(QMainWindow):
             self.flag.setPixmap(icon("check", "#" + tone()[0]).pixmap(20, 20))
         else:
             self.flag.setPixmap(icon("sync", "#" + tone()[0]).pixmap(20, 20))
+            transfers = fc.transfers(p)
             where = (
-                [f"{LABEL[s]}发出 {sum(1 for _, src in p['ops'] if src == s)} 个" for s in LABEL]
-                if p["ops"]
+                [f"{LABEL[s]}发出 {sum(1 for _, src in transfers if src == s)} 个" for s in LABEL]
+                if transfers
                 else []
             )
             if p["dirs"]:
@@ -988,10 +994,15 @@ class Window(QMainWindow):
             self.tabs.setCurrentIndex(2)
             return
         p = self.selected_plan()
-        data = sum(p["files"][s][k][1] for k, s in p["ops"])
-        msg = f"传输 {len(p['ops'])} 个文件，共 {size(data)}，新建 {len(p['dirs'])} 个目录。\n"
-        if p["moves"]:
-            msg += f"接收端直接改名或移动 {len(p['moves'])} 个文件。\n"
+        transfers = fc.transfers(p)
+        data = sum(p["files"][s][k][1] for k, s in transfers)
+        msg = f"传输 {len(transfers)} 个文件，共 {size(data)}，新建 {len(p['dirs'])} 个目录。\n"
+        edited = len(transfers) - len(p["ops"])
+        direct = len(p["moves"]) - edited
+        if direct:
+            msg += f"接收端直接改名或移动 {direct} 个文件。\n"
+        if edited:
+            msg += f"其中 {edited} 个文件改名或移动并更新，新版校验成功后移除旧路径。\n"
         hidden = sum(self.files.isRowHidden(i) for i, x in self.checked())
         if hidden:
             msg += f"其中包含 {hidden} 个被筛选隐藏的勾选项。\n"
@@ -1006,7 +1017,7 @@ class Window(QMainWindow):
         if self.keynames:
             msg += "\n以下敏感文件会进入私有仓库历史\n" + "\n".join(self.keynames) + "\n"
         deletes = fc.deletion_list(p, p["removals"])
-        details = [fc.describe(*move) for move in p["moves"]]
+        details = [fc.describe(p, *move) for move in p["moves"]]
         details.extend(LABEL[s] + " 发出 · " + k for k, s in p["ops"])
         details.extend("新建 · " + k for k, s in p["dirs"])
         details.extend(r + " · " + tag for r, tag in self.states.items() if tag != "已对齐")

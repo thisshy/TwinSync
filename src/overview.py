@@ -2,6 +2,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
 import core as c
+import file_changes as fc
 from appearance import button, label, mark, panel, tone
 from sync import size
 
@@ -84,7 +85,7 @@ class Overview(QWidget):
     def display(self, p=None, states=None):
         states = states or {}
         git = sum(tag != "已对齐" for tag in states.values())
-        entries = [] if not p else p["ops"]
+        entries = [] if not p else fc.transfers(p)
         scanned = (
             p
             and p["mode"] != "git"

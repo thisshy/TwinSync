@@ -185,7 +185,7 @@ class Session:
                         for k in sorted(set(scans[s]["dirs"]) - set(scans[t]["dirs"]))
                         if k not in base
                     ]
-                fc.classify(plan)
+                fc.classify(plan, nodes)
         return plan
 
     def git_sync(self, r, row):
@@ -403,7 +403,7 @@ class Session:
                     failed.append(key + " · " + str(e))
                     log.add("创建目录", key, journal.FROM[side], "失败")
             done = {}
-            total = sum(files[s][k][1] for k, s in plan["ops"])
+            total = sum(files[s][k][1] for k, s in fc.transfers(plan))
             finished = 0
             rate = network_info.Rate()
 
@@ -444,7 +444,23 @@ class Session:
             finally:
                 if done:
                     db.base_put(done)
-        changes = fc.apply_changes(self, plan, log, failed)
+
+        def send_update(old, new, side, src, dst):
+            nonlocal finished, ok
+            self.nodes[side].verify_move(old, new, src)
+            copy(
+                self.nodes[side],
+                self.nodes[fc.PEER[side]],
+                new,
+                src,
+                strict_time=True,
+                progress=progress,
+                moved_from=(old, dst),
+            )
+            finished += src[1]
+            ok += 1
+
+        changes = fc.apply_changes(self, plan, log, failed, send_update)
         result.append(f"文件传输 {ok} 项 · 冲突保留 {len(plan['conf'])} 项" + changes)
         journal.legacy(result[-1])
         for e in failed:

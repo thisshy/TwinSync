@@ -121,7 +121,7 @@ class Remote:
             self.p.stderr.close()
 
 
-def copy(a, b, key, info, old=None, to_key=None, strict_time=False, progress=None):
+def copy(a, b, key, info, old=None, to_key=None, strict_time=False, progress=None, moved_from=None):
     try:
         a.start(key, info, None, False, strict_time)
         offset = b.start(key if to_key is None else to_key, info, old, True, strict_time) or 0
@@ -140,7 +140,11 @@ def copy(a, b, key, info, old=None, to_key=None, strict_time=False, progress=Non
                 progress(info[1] - remaining, len(chunk))
         if strict_time:
             a.check_source()
-        b.finish()
+        if moved_from:
+            a.verify_move(moved_from[0], key, info)
+            b.finish(moved_from)
+        else:
+            b.finish()
     finally:
         try:
             a.close()
