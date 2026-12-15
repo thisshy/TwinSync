@@ -80,7 +80,7 @@ class CodexDialog(QDialog):
             label(
                 "当前目录范围内的文件与 Git 仓库，加上所选 Codex 内容。双向核对后再确认。"
                 if switch
-                else "最近 14 天更新的主对话    ·    不含归档和子对话    ·    按同名项目匹配",
+                else "任一端近 14 天更新的主对话    ·    不含归档和子对话    ·    跟随项目移动",
                 "small",
             )
         )
@@ -412,9 +412,6 @@ class CodexDialog(QDialog):
             details.extend(detail_lines(p, actions))
         lines.append(f"Codex 已选 {len(picks)} 项，共 {len(jobs)} 次传输。")
         lines.append("直接覆盖接收端旧版本，不留备份。")
-        forks = sum(bool(job.get("fork")) for job in jobs)
-        if forks:
-            lines.append(f"将用最新版本覆盖 {forks} 条分叉对话的旧版。")
         if hidden:
             lines.append(f"包含筛选隐藏的 {hidden} 项。")
         if sides:
@@ -436,8 +433,8 @@ class CodexDialog(QDialog):
         deletes = fc.deletion_list(p, [k for k, v in actions.items() if v == "remove"]) if p else []
         for i, row, selected in picks:
             action = self.selection.actions[i]
-            if any(job.get("fork") for job in selected):
-                action += "（新版覆盖旧版）"
+            if any("project" in job for job in selected):
+                action += "（" + row["status"] + "）"
             details.append(f"{action} · {row['project'] or row['kind']} · {row['title']}")
         question = "确认双向同步，准备切换到" + self.target + "？" if p else "执行所选 Codex 同步？"
         if confirm_sync(
@@ -447,7 +444,7 @@ class CodexDialog(QDialog):
             "\n".join(lines),
             details,
             deletes,
-            bool(forks or any(j["kind"] == "memory" for j in jobs)),
+            any(j["kind"] == "memory" for j in jobs),
         ):
             self.run(
                 lambda s, notify: handoff.execute(

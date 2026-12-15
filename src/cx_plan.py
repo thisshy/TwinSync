@@ -4,8 +4,9 @@ import time
 import uuid
 from collections import defaultdict
 
+import core as c
 import journal
-from cx_chats import ensure, match, update_order, valid_id
+from cx_chats import ensure, match, project_hash, update_order, valid_id
 from cx_store import filetype, skill_allowed
 from network_info import Rate
 from sync import LABEL
@@ -48,13 +49,28 @@ def chat_job(side, uid, info, old=None, *, offset=0, prefix="", fork=None):
     return job
 
 
-def chat_plan(nodes, inv, note):
+def project_side(x, y, prior, order):
+    # A sidebar move need not change the last message timestamp.
+    if prior == project_hash(x["project"]):
+        return L
+    if prior == project_hash(y["project"]):
+        return D
+    return (D if order > 0 else L) if order else c.SIDE
+
+
+def chat_plan(nodes, inv, note, now=None, same_projects=None):
     ensure(inv[D]["schema"] == inv[L]["schema"], "两端 Codex 数据库结构不一致")
-    rows = {s: inv[s]["rows"] for s in OTHER}
+    rows = {s: inv[s]["rows"].copy() for s in OTHER}
     ids = {s: set(inv[s]["ids"]) for s in OTHER}
     keys = set(rows[D]) | set(rows[L])
     # Older releases generated a separate ID for each copy. Leave those copies local.
     mirrors = {twin_id(uid, side) for side in OTHER for uid in ids[side] if valid_id(uid)}
+    now = int(time.time()) if now is None else now
+    prior = nodes[D].cx_projects()
+    for s in OTHER:
+        missing = (keys & ids[s]) - rows[s].keys() - mirrors
+        if missing:
+            rows[s].update(nodes[s].cx_counterparts(sorted(missing), now))
     results = []
 
     def compare(side, uid):
@@ -67,68 +83,73 @@ def chat_plan(nodes, inv, note):
                 source = job["side"]
                 choices[LABEL[source] + " → " + LABEL[OTHER[source]]] = [job]
             title = job["src"]["title"] if job else x["title"]
+            group = job.get("project", job["src"]["project"]) if job else x["project"]
             results.append(
                 entry(
                     "聊天",
                     title,
                     status,
                     choices,
-                    x["project"] or "无项目",
+                    group or "无项目",
                     max(x["date"], y["date"] if y else 0),
                     tip=tip or status,
                 )
             )
 
+        if not y and uid in ids[other]:
+            # Archived, child and attached threads are never reintroduced.
+            return
         if x["reason"] or (y and y["reason"]):
             return line(x["reason"] or y["reason"])
-        if not y and uid in ids[other]:
-            return line("另一端已存在，超出同步范围")
         if x["owner"] and any(inv[s]["owner"] != x["owner"] for s in OTHER):
             return line("对话账号不匹配")
-        match(x["project"], inv[other]["projects"])
         if not y:
+            match(x["project"], inv[other]["projects"])
             return line(f"新增 · {x['count']} 轮", chat_job(side, uid, x))
-        if y["owner"] and any(inv[s]["owner"] != y["owner"] for s in OTHER):
-            return line("对话账号不匹配")
-        if x["project"].casefold() != y["project"].casefold():
-            return line("两端项目不同，跳过更新")
-        match(y["project"], inv[side]["projects"])
-        n1, h1 = nodes[side].cx_probe(uid, x, uid)
-        n2, h2 = nodes[other].cx_probe(uid, y, uid)
-        if h1 == h2:
-            return
-        if n1 != n2:
-            sender, new, old, n, prefix = (side, x, y, n2, h2) if n1 > n2 else (other, y, x, n1, h1)
-            if nodes[sender].cx_probe(uid, new, uid, n)[1] == prefix:
-                return line(
-                    f"续传 · {old['count']} → {new['count']} 轮",
-                    chat_job(sender, uid, new, old, offset=n, prefix=prefix),
-                )
-
-        # Neither log extends the other. Compare Codex's timestamps, never file dates or sizes.
         if x["owner"] != y["owner"]:
-            return line("分叉 · 账号不同，跳过")
+            return line("对话账号不匹配")
+
+        # Both devices have this ID. Resolve membership independently of content.
         order = update_order(x, y)
-        if not order:
-            return line(
-                "分叉 · 更新时间相同，跳过", tip="无法判断哪边更新，请在要保留的一端续聊后重扫。"
-            )
-        sender, new, old, src_hash, dst_hash = (
-            (side, x, y, h1, h2) if order > 0 else (other, y, x, h2, h1)
+        moved = x["project"].casefold() != y["project"].casefold()
+        if moved:
+            project_from = project_side(x, y, prior.get(uid), order)
+            target = rows[project_from][uid]["project"]
+            match(target, inv[OTHER[project_from]]["projects"])
+            move = "移入 " + target if target else "移出项目"
+        elif same_projects is not None:
+            same_projects[uid] = project_hash(x["project"])
+
+        n1, h1 = nodes[D].cx_probe(uid, x, uid)
+        n2, h2 = nodes[L].cx_probe(uid, y, uid)
+        if h1 == h2:
+            if moved:
+                job = chat_job(
+                    project_from, uid, rows[project_from][uid], rows[OTHER[project_from]][uid]
+                )
+                job.update(project=target, project_only=True, project_digest=h1)
+                line(move, job, "仅同步项目归属，聊天内容不变。")
+            return
+        # Only continue a prefix if the longer log is not older.
+        sender = D if order > 0 or (not order and n1 > n2) else L
+        new, old, size, n, src_hash, dst_hash = (
+            (x, y, n1, n2, h1, h2) if sender == D else (y, x, n2, n1, h2, h1)
         )
-        job = chat_job(sender, uid, new, old, fork={"src": src_hash, "dst": dst_hash})
-        stamps = [
-            LABEL[s] + " " + time.strftime("%m-%d %H:%M:%S", time.localtime(r["date"]))
-            for s, r in ((side, x), (other, y))
-        ]
-        line(
-            "分叉 · 新版覆盖旧版",
-            job,
-            "\n".join(
-                stamps
-                + [f"保留{LABEL[sender]}的 {new['count']} 轮，覆盖另一端的 {old['count']} 轮。"]
-            ),
-        )
+        if size > n and nodes[sender].cx_probe(uid, new, uid, n)[1] == dst_hash:
+            job = chat_job(sender, uid, new, old, offset=n, prefix=dst_hash)
+            status = "续传"
+        elif order:
+            job = chat_job(sender, uid, new, old, fork={"src": src_hash, "dst": dst_hash})
+            status = "新版覆盖"
+        else:
+            return line("更新时间相同，跳过", tip="无法判断哪边更新，请在要保留的一端续聊后重扫。")
+        if moved:
+            job["project"] = target
+            if project_from != sender:
+                job.update(reproject_source=True, project_digest=src_hash)
+                move = LABEL[sender] + move
+            status += " · " + move
+        line(status, job)
 
     def recent(uid):
         return max(rows[s].get(uid, {}).get("date", 0) for s in OTHER)
@@ -213,9 +234,10 @@ def scan(session, flags, mem_source=""):
         session.note("读取" + LABEL[side] + "的 Codex 索引")
         inv[side] = nodes[side].cx_scan(flags, now)
     rows = []
+    same_projects = {}
     if "chats" in flags:
         session.note("核对最近 14 天对话、项目和更新时间")
-        rows += chat_plan(nodes, inv, session.note)
+        rows += chat_plan(nodes, inv, session.note, now, same_projects)
     add, same = preferences_plan(inv, nodes[D].cx_prior())
     rows.extend(add)
     if mem_source:
@@ -237,6 +259,7 @@ def scan(session, flags, mem_source=""):
     return dict(
         rows=rows,
         same=same,
+        same_projects=same_projects,
         running=[LABEL[s] for s in OTHER if inv[s]["running"]],
         counts=[len(inv[s].get("rows", {})) for s in OTHER],
         flags=flags,
@@ -249,7 +272,7 @@ def scan(session, flags, mem_source=""):
 
 def receivers(jobs):
     return {OTHER[j["side"]] for j in jobs if j["kind"] in ("chat", "memory")} | {
-        j["side"] for j in jobs if j["kind"] == "memory"
+        j["side"] for j in jobs if j["kind"] == "memory" or j.get("reproject_source")
     }
 
 
@@ -266,6 +289,7 @@ def _apply(session, plan, jobs, log):
     ensure(all(j in allowed for j in jobs), "同步清单已改变")
     busy = [LABEL[s] for s in receivers(jobs) if nodes[s].cx_busy()]
     ensure(not busy, "请先完全退出以下设备的 Codex 再试，尚未开始写入。" + "、".join(busy))
+    same_projects = plan.get("same_projects", {})
     done = 0
     for idx, job in enumerate(jobs, 1):
         s = job["side"]
@@ -276,28 +300,44 @@ def _apply(session, plan, jobs, log):
         session.note("校验并打包  " + title)
         committed = False
         try:
-            meta = a.cx_export(job)
-            b.cx_receive()
-            sent = 0
-            rate = Rate()
-            last = 0
-            while sent < meta[0]:
-                block = a.cx_pull()
-                ensure(block, "传输中断")
-                b.cx_push(block)
-                sent += len(block)
-                when = time.monotonic()
-                speed = rate.add(len(block))
-                if when - last > 0.25 or sent == meta[0]:
-                    session.note(f"{title}    {sent / meta[0]:.0%}    {speed / 1048576:.1f} MB/s")
-                    if getattr(session, "progress", None):
-                        session.progress(sent, meta[0], speed)
-                    last = when
-            session.note("接收端校验与写入  " + title)
-            b.cx_commit(job, meta)
+            if job.get("project_only"):
+                uid = job["src_id"]
+                ensure(
+                    a.cx_probe(uid, job["src"], uid)[1] == job["project_digest"],
+                    "来源对话已变化，请重新扫描",
+                )
+                b.cx_project(job)
+            else:
+                meta = a.cx_export(job)
+                b.cx_receive()
+                sent = 0
+                rate = Rate()
+                last = 0
+                while sent < meta[0]:
+                    block = a.cx_pull()
+                    ensure(block, "传输中断")
+                    b.cx_push(block)
+                    sent += len(block)
+                    when = time.monotonic()
+                    speed = rate.add(len(block))
+                    if when - last > 0.25 or sent == meta[0]:
+                        session.note(
+                            f"{title}    {sent / meta[0]:.0%}    {speed / 1048576:.1f} MB/s"
+                        )
+                        if getattr(session, "progress", None):
+                            session.progress(sent, meta[0], speed)
+                        last = when
+                session.note("接收端校验与写入  " + title)
+                b.cx_commit(job, meta)
+                if job.get("reproject_source"):
+                    a.cx_project(job)
             committed = True
             done += 1
             log.codex(job)
+            if job["kind"] == "chat" and "same_projects" in plan:
+                nodes[D].cx_record_projects(
+                    {job["dest_id"]: project_hash(job.get("project", job["src"]["project"]))}
+                )
             if job["kind"] == "files":
                 nodes[D].cx_record({k: v[0] for k, v in job["items"].items()})
             journal.legacy("Codex · " + title + " · " + job["kind"] + " · 已完成")
@@ -310,6 +350,8 @@ def _apply(session, plan, jobs, log):
                 a.cx_clear()
             finally:
                 b.cx_clear()
+    if same_projects:
+        nodes[D].cx_record_projects(same_projects)
     if plan["same"]:
         nodes[D].cx_record(plan["same"])
     return done

@@ -158,10 +158,7 @@ def validate_fork(job):
         job["src_id"] == job["dest_id"] and dst and not job.get("offset"),
         "分叉覆盖必须对应同一条已有对话",
     )
-    ensure(
-        src["owner"] == dst["owner"] and src["project"].casefold() == dst["project"].casefold(),
-        "分叉对话的账号或项目不一致",
-    )
+    ensure(src["owner"] == dst["owner"], "分叉对话的账号不一致")
     ensure(update_order(src, dst) > 0, "来源并非更新的对话，已停止覆盖")
     hashes = job["fork"]
     ensure(
@@ -183,7 +180,13 @@ def validate_destination(home, job):
         ensure(compatible(state, hist) == job["src"]["schema"], "接收端 Codex 索引结构已改变")
         owner = job["src"]["owner"]
         ensure(not owner or latest_owner(state) == owner, "接收端账号不匹配")
-        match(job["src"]["project"], projects(state, settings(side)))
+        if job.get("dst"):
+            ensure(
+                job["src_id"] == job["dest_id"] and owner == job["dst"]["owner"],
+                "对话编号或账号不匹配",
+            )
+            ensure(update_order(job["src"], job["dst"]) >= 0, "来源对话早于目标，已停止覆盖")
+        match(job.get("project", job["src"]["project"]), projects(state, settings(side)))
 
 
 def projects(db, ui):
@@ -319,7 +322,8 @@ def describe(home, row, hist, ui, pm, now):
     return result
 
 
-def catalog(home, now):
+def catalog(home, now, requested=None):
+    # Start with recent threads. Only look up older IDs explicitly present on the other side.
     with (
         closing(ro(home, STATE)) as state,
         closing(ro(home, HISTORY)) as hist,
@@ -328,21 +332,30 @@ def catalog(home, now):
         schema = compatible(state, hist)
         ui = settings(side)
         pm = projects(state, ui)
-        ids = [r[0] for r in state.execute("SELECT id FROM threads")]
+        query = """SELECT * FROM threads WHERE archived=0 AND archived_at IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=threads.id)"""
+        if requested is None:
+            ids = [r[0] for r in state.execute("SELECT id FROM threads")]
+            cutoff = now - DAYS * 86400
+            records = state.execute(
+                query + " AND updated_at>=? ORDER BY updated_at DESC", (cutoff,)
+            )
+        else:
+            ids = []
+            cutoff = 0
+            records = (r for uid in requested for r in state.execute(query + " AND id=?", (uid,)))
         rows = {}
-        cutoff = now - DAYS * 86400
-        for row in state.execute(
-            """SELECT * FROM threads WHERE archived=0 AND archived_at IS NULL
-             AND updated_at>=? AND NOT EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=threads.id)
-             ORDER BY updated_at DESC""",
-            (cutoff,),
-        ):
+        for row in records:
             if eligible(row, cutoff):
                 rows[row["id"]] = dict(describe(home, row, hist, ui, pm, now), schema=schema)
         return dict(rows=rows, ids=ids, projects=pm, schema=schema, owner=latest_owner(state))
 
 
-def single(home, uid, expected):
+def project_hash(name):
+    return hashlib.sha256(name.casefold().encode()).hexdigest()
+
+
+def single(home, uid, expected, *, allow_old=False):
     with (
         closing(ro(home, STATE)) as db,
         closing(ro(home, HISTORY)) as hist,
@@ -353,7 +366,14 @@ def single(home, uid, expected):
             ensure(not row, "目标已存在同 ID 对话，需重新扫描")
             return
         now = int(time.time())
-        ensure(row and eligible(row, now - DAYS * 86400), "对话已归档、过期或移除")
+        ensure(
+            row
+            and eligible(row, 0 if allow_old else now - DAYS * 86400)
+            and not db.execute(
+                "SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=?", (uid,)
+            ).fetchone(),
+            "对话已归档、过期或移除",
+        )
         ui = settings(side)
         meta = dict(
             describe(home, row, hist, ui, projects(db, ui), now), schema=compatible(db, hist)
@@ -389,7 +409,7 @@ def log_blocks(file, src, dst):
 
 
 def probe(home, uid, expected, canonical, limit=None):
-    f = single(home, uid, expected)
+    f = single(home, uid, expected, allow_old=True)
     ensure(f and valid_id(canonical), "无效对话")
     n = 0
     sha = hashlib.sha256()
@@ -501,10 +521,64 @@ def add_row(db, table, entry):
     )
 
 
+def check_target(conn, row, expected, ui, pm):
+    ensure(
+        row
+        and eligible(row, 0)
+        and row["updated_at_ms"] == expected["stamp"][0]
+        and row["updated_at"] == expected["date"]
+        and identity(row["creator_user_id"], row["creator_account_id"]) == expected["owner"]
+        and not conn.execute(
+            "SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=?", (row["id"],)
+        ).fetchone(),
+        "目标对话已变化",
+    )
+    ensure(membership(row, ui, pm) == expected["project"], "目标项目已变化")
+
+
+def set_project(home, job):
+    # The two logs match, or the newer log was just sent in the opposite direction.
+    require_idle()
+    uid = job["dest_id"]
+    src, dst = job["src"], job["dst"]
+    ensure(
+        valid_id(uid)
+        and uid == job["src_id"]
+        and src["owner"] == dst["owner"]
+        and src["schema"] == dst["schema"],
+        "对话编号、账号或结构不匹配",
+    )
+    ensure(max(src["date"], dst["date"]) >= int(time.time()) - DAYS * 86400, "对话已超出两周")
+    expected, other = (src, dst) if job.get("reproject_source") else (dst, src)
+    name = other["project"]
+    ensure(name == job["project"], "项目方向已变化")
+    ensure(
+        probe(home, uid, expected, uid)[1] == job["project_digest"], "对话内容已变化，请重新扫描"
+    )
+    with closing(connect_target(home)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ui = settings(conn, "sidebar.")
+        pm = projects(conn, ui)
+        key = match(name, pm)
+        row = conn.execute("SELECT * FROM threads WHERE id=?", (uid,)).fetchone()
+        check_target(conn, row, expected, ui, pm)
+        ensure(not expected["owner"] or latest_owner(conn) == expected["owner"], "接收端账号不匹配")
+        require_idle()
+        conn.execute(
+            "UPDATE threads SET project_id=? WHERE id=?", (pm[key]["server"] if key else None, uid)
+        )
+        assign_project(conn, ui, uid, key)
+        updated = conn.execute("SELECT * FROM threads WHERE id=?", (uid,)).fetchone()
+        ensure(
+            membership(updated, settings(conn, "sidebar."), pm).casefold() == name.casefold(),
+            "侧栏项目核对失败",
+        )
+
+
 def import_chat(home, job, z):
     uid = job["dest_id"]
     ensure(valid_id(uid), "无效对话编号")
-    f = single(home, uid, job["dst"])
+    f = single(home, uid, job["dst"], allow_old=True)
     meta = json.loads(z.read("metadata"))
     data = meta["rows"]
     h = data["threads"][0]
@@ -529,12 +603,12 @@ def import_chat(home, job, z):
     )
     offset = job.get("offset", 0)
     fork = job.get("fork")
+    ensure(
+        h["updated_at_ms"] == job["src"]["stamp"][0] and h["updated_at"] == job["src"]["date"],
+        "来源对话更新时间已变化",
+    )
     if fork:
         validate_fork(job)
-        ensure(
-            h["updated_at_ms"] == job["src"]["stamp"][0] and h["updated_at"] == job["src"]["date"],
-            "来源对话更新时间已变化",
-        )
         ensure(meta["hash"] == fork["src"], "来源对话与扫描结果不符")
     ensure(bool(f) == bool(offset or fork), "不能覆盖未确认的对话")
     if not f:
@@ -572,7 +646,7 @@ def import_chat(home, job, z):
             with new.open("rb") as inp, zstd.open(tmp / "compressed", "wb") as out:
                 shutil.copyfileobj(inp, out)
             new = tmp / "compressed"
-        single(home, uid, job["dst"])
+        single(home, uid, job["dst"], allow_old=True)
         require_idle()
         with closing(connect_target(home)) as conn:
             before = tmp / "old"
@@ -580,19 +654,14 @@ def import_chat(home, job, z):
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 ui = settings(conn, "sidebar.")
+                name = job.get("project", job["src"]["project"])
                 pm = projects(conn, ui)
-                key = match(job["src"]["project"], pm)
+                key = match(name, pm)
                 old = conn.execute("SELECT * FROM threads WHERE id=?", (uid,)).fetchone()
                 ensure(bool(old) == bool(offset or fork), "目标对话已变化")
                 if old:
-                    ensure(
-                        eligible(old, int(time.time()) - DAYS * 86400)
-                        and old["updated_at_ms"] == job["dst"]["stamp"][0],
-                        "目标对话已变化",
-                    )
-                    ensure(membership(old, ui, pm) == job["dst"]["project"], "目标项目已变化")
+                    check_target(conn, old, job["dst"], ui, pm)
                     if fork:
-                        ensure(old["updated_at"] == job["dst"]["date"], "目标对话更新时间已变化")
                         digest = hashlib.sha256()
                         for block in log_blocks(f, uid, uid):
                             digest.update(block)
@@ -650,11 +719,10 @@ def import_chat(home, job, z):
                 for t in TABLES[1:]:
                     for r in data[t]:
                         add_row(conn, t, r)
-                if not old:
+                if not old or name.casefold() != job["dst"]["project"].casefold():
                     assign_project(conn, ui, uid, key)
                 ensure(
-                    membership(h, settings(conn, "sidebar."), pm).casefold()
-                    == job["src"]["project"].casefold(),
+                    membership(h, settings(conn, "sidebar."), pm).casefold() == name.casefold(),
                     "侧栏项目核对失败",
                 )
                 require_idle()

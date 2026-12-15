@@ -274,6 +274,25 @@ class Store:
             out["memory"] = memory_manifest(self.home)
         return out
 
+    def cx_counterparts(self, ids, now):
+        return ch.catalog(self.home, now, ids)["rows"]
+
+    def cx_project(self, job):
+        ch.set_project(self.home, job)
+
+    def cx_projects(self):
+        path = c.path(self.state, "codex-projects.json")
+        return json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
+
+    def cx_record_projects(self, entries):
+        seen = self.cx_projects()
+        for uid, digest in entries.items():
+            ensure(ch.valid_id(uid) and re.fullmatch("[0-9a-f]{64}", digest), "无效的项目同步记录")
+            seen[uid] = digest
+        tmp = c.path(self.state, "codex-projects.tmp")
+        tmp.write_text(json.dumps(seen), encoding="utf8")
+        os.replace(tmp, c.path(self.state, "codex-projects.json"))
+
     def cx_probe(self, uid, expected, canonical, limit=None):
         return ch.probe(self.home, uid, expected, canonical, limit)
 

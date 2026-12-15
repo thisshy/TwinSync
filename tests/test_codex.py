@@ -194,7 +194,7 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(sql(self.l, chat.STATE, "SELECT id FROM threads"), [])
 
     def test_prefix_and_compression(self):
-        uid = seed(self.d, lines=("first", "second"))
+        uid = seed(self.d, lines=("first", "second"), age=500)
         seed(self.l, uid, lines=("first",), compressed=True)
         p = self.scan()
         self.assertGreater(jobs(p)[0]["offset"], 0)
@@ -245,7 +245,7 @@ class CodexTests(unittest.TestCase):
         self.assertFalse(self.scan()["rows"])
         self.assertEqual(sql(self.l, chat.HISTORY, "SELECT item FROM thread_items"), [("D",)])
 
-    def test_fork_refuses_stale_target_and_different_projects(self):
+    def test_fork_refuses_stale_target_then_follows_newer_project(self):
         uid = seed(self.d, lines=("new",), age=500)
         seed(self.l, uid, lines=("old",), age=900)
         p = self.scan()
@@ -253,8 +253,148 @@ class CodexTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.apply(p)
         self.assertEqual(sql(self.l, chat.HISTORY, "SELECT item FROM thread_items"), [("old",)])
+        self.assertFalse(self.s.nodes["desktop"].cx_projects())
         sql(self.l, chat.UI, "DELETE FROM settings WHERE key=?", chat.LOOSE)
-        self.assertFalse(jobs(self.scan()))
+        p = self.scan()
+        self.assertEqual(jobs(p)[0]["project"], "")
+        self.apply(p)
+        self.assertFalse(self.scan()["rows"])
+        self.assertEqual(sql(self.l, chat.STATE, "SELECT project_id FROM threads"), [(None,)])
+
+    def move(self, home, uid, into):
+        # Match a sidebar-only edit: no new turn or timestamp, no change to threads.project_id.
+        with closing(chat.connect_target(home)) as db, db:
+            chat.assign_project(
+                db, chat.settings(db, "sidebar."), uid, home.name + "local" if into else None
+            )
+
+    def test_either_recent_and_shorter_prefix_wins(self):
+        uid = seed(self.l, lines=("hello",), age=400, project=True)
+        seed(self.d, uid, lines=("hello", "older"), age=18 * 86400, compressed=True)
+        stale = seed(self.d, age=20 * 86400)
+        seed(self.l, stale, lines=("different",), age=16 * 86400)
+        p = self.scan()
+        self.assertEqual(p["counts"], [0, 1])
+        self.assertEqual([j["dest_id"] for j in jobs(p)], [uid])
+        self.assertEqual(jobs(p)[0]["side"], "laptop")
+        self.assertTrue(jobs(p)[0]["fork"])
+        self.apply(p)
+        self.assertEqual(
+            sql(self.d, chat.STATE, "SELECT project_id FROM threads WHERE id=?", uid),
+            [("desktopserver",)],
+        )
+        self.assertEqual(
+            sql(self.d, chat.HISTORY, "SELECT item FROM thread_items WHERE thread_id=?", uid),
+            [("hello",)],
+        )
+        self.assertEqual(self.scan()["rows"], [])
+        self.assert_no_snapshots()
+
+    def test_old_peer_prefix_and_archived_or_spawned_peers(self):
+        uid = seed(self.d, lines=("a", "b"), age=14 * 86400 - 600)
+        seed(self.l, uid, lines=("a",), age=16 * 86400)
+        for mode in ("archived", "child"):
+            other = seed(self.d)
+            seed(self.l, other, age=21 * 86400)
+            if mode == "archived":
+                sql(self.l, chat.STATE, "UPDATE threads SET archived=1 WHERE id=?", other)
+            else:
+                sql(self.l, chat.STATE, "INSERT INTO thread_spawn_edges VALUES(?)", other)
+        p = self.scan()
+        self.assertEqual(len(p["rows"]), 1)
+        self.assertGreater(jobs(p)[0]["offset"], 0)
+        self.apply(p)
+        self.assertEqual(self.scan()["rows"], [])
+
+    def test_sidebar_only_moves_both_ways_without_replacing_history(self):
+        uid = seed(self.d)
+        self.apply(self.scan())
+        files = [next((h / "sessions").rglob("*.jsonl")) for h in (self.d, self.l)]
+        before = [(f.stat().st_mtime_ns, f.read_bytes()) for f in files]
+        self.move(self.l, uid, True)
+        sql(
+            self.l,
+            chat.STATE,
+            "UPDATE threads SET updated_at=updated_at-1500000,updated_at_ms=updated_at_ms-1500000000",
+        )
+        first = self.scan()
+        self.assertEqual(jobs(first)[0]["side"], "laptop")
+        self.assertTrue(jobs(first)[0]["project_only"])
+        with patch.object(self.s.nodes["laptop"], "cx_export", side_effect=AssertionError):
+            self.apply(first)
+        self.assertEqual(self.scan()["rows"], [])
+        self.assertEqual(
+            sql(self.d, chat.STATE, "SELECT project_id FROM threads"), [("desktopserver",)]
+        )
+        with closing(chat.ro(self.d, chat.UI)) as db:
+            ui = chat.settings(db)
+            self.assertEqual(ui[chat.ASSIGN][uid]["projectId"], "desktoplocal")
+            self.assertIn(uid, ui[chat.ORDER]["desktoplocal"]["threadIds"])
+            self.assertNotIn(uid, ui[chat.LOOSE])
+        self.move(self.d, uid, False)
+        second = self.scan()
+        self.assertEqual(jobs(second)[0]["side"], "desktop")
+        self.apply(second)
+        self.assertEqual(self.scan()["rows"], [])
+        with closing(chat.ro(self.l, chat.UI)) as db:
+            ui = chat.settings(db)
+            self.assertIn(uid, ui[chat.LOOSE])
+            self.assertNotIn(uid, ui[chat.ASSIGN])
+            self.assertNotIn(uid, ui[chat.ORDER]["laptoplocal"]["threadIds"])
+        self.assertEqual(before, [(f.stat().st_mtime_ns, f.read_bytes()) for f in files])
+        self.assert_no_snapshots()
+
+    def test_newer_content_and_opposite_project_move(self):
+        uid = seed(self.d, lines=("new",), age=600)
+        seed(self.l, uid, lines=("old",), age=900)
+        self.s.nodes["desktop"].cx_record_projects({uid: chat.project_hash("")})
+        self.move(self.l, uid, True)
+        p = self.scan()
+        self.assertEqual(plan.receivers(jobs(p)), {"desktop", "laptop"})
+        self.assertEqual(jobs(p)[0]["side"], "desktop")
+        self.assertTrue(jobs(p)[0]["reproject_source"])
+        self.apply(p)
+        self.assertEqual(self.scan()["rows"], [])
+        for h in (self.d, self.l):
+            self.assertEqual(
+                sql(h, chat.STATE, "SELECT project_id FROM threads"), [(h.name + "server",)]
+            )
+            self.assertEqual(sql(h, chat.HISTORY, "SELECT item FROM thread_items"), [("new",)])
+        self.assert_no_snapshots()
+
+    def test_project_only_rollback_and_late_move(self):
+        uid = seed(self.d, project=True, age=500)
+        seed(self.l, uid, age=900)
+        sql(self.l, chat.STATE, "UPDATE threads SET project_id=NULL")
+        p = self.scan()
+        with (
+            patch.object(chat, "assign_project", side_effect=ValueError("changed")),
+            self.assertRaises(RuntimeError),
+        ):
+            self.apply(p)
+        self.assertEqual(sql(self.l, chat.STATE, "SELECT project_id FROM threads"), [(None,)])
+        self.assertEqual(len(jobs(self.scan())), 1)
+        self.move(self.l, uid, True)
+        with self.assertRaises(RuntimeError):
+            self.apply(p)
+        self.assertEqual(self.scan()["rows"], [])
+
+    def test_equal_timestamp_move_follows_initiating_device(self):
+        uid = seed(self.d, project=True)
+        seed(self.l, uid)
+        stamp = int(time.time()) - 500
+        for h in (self.d, self.l):
+            sql(
+                h,
+                chat.STATE,
+                "UPDATE threads SET updated_at=?, updated_at_ms=?",
+                stamp,
+                stamp * 1000,
+            )
+        for side in ("desktop", "laptop"):
+            with patch.object(c, "SIDE", side):
+                self.assertEqual(jobs(self.scan())[0]["side"], side)
+        self.assertEqual(self.s.nodes["desktop"].cx_projects(), {})
 
     def test_fork_legacy_copies_stay_local(self):
         uid = seed(self.d, lines=("D",), age=700)

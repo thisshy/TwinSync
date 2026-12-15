@@ -33,7 +33,9 @@ def chat_meta(row, action):
     notes = [time.strftime("%Y-%m-%d %H:%M", stamp)] if stamp else []
     jobs = row["choices"].get(action, []) if row["kind"] == "聊天" else []
     amount = "—"
-    if jobs and all("bytes" in job["src"] for job in jobs):
+    if jobs and jobs[0].get("project_only"):
+        amount = "仅归属"
+    elif jobs and all("bytes" in job["src"] for job in jobs):
         amount = size(sum(job["src"]["bytes"] for job in jobs))
         notes.extend(LABEL[j["side"]] + "会话文件 " + size(j["src"]["bytes"]) for j in jobs)
     return when, amount, notes
@@ -159,7 +161,7 @@ class Selection(QWidget):
         )
         for col in range(self.tree.columnCount()):
             item.setToolTip(col, tooltip)
-        warn = len(opts) > 1 or "分叉" in row["status"] or row["kind"] == "完整记忆"
+        warn = len(opts) > 1 or row["kind"] == "完整记忆"
         ink = QColor("#" + tone(4 if not opts else 3 if warn else 0)[0])
         item.setForeground(3, ink)
         item.setForeground(4, ink)

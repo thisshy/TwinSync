@@ -104,11 +104,13 @@ class Log:
             if job["kind"] == "chat":
                 src = job["src"]
                 name = (
-                    (clean(src.get("project")) or "无项目")
+                    (clean(job.get("project", src.get("project"))) or "无项目")
                     + " / "
                     + (clean(src.get("title")) or "未命名对话")
                 )
-                self.add("Codex 聊天", name, side, status)
+                self.add(
+                    "Codex 项目" if job.get("project_only") else "Codex 聊天", name, side, status
+                )
             elif job["kind"] in ("files", "memory"):
                 memory = job["kind"] == "memory"
                 for key in job["src"] if memory else job["items"]:
