@@ -11,6 +11,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from git_proxy import apply_github_proxy
 from settings import read_config
 
 HOME = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parents[1]
@@ -178,7 +179,7 @@ def check(r):
     return path(ROOT, r)
 
 
-def command(cwd, args, data=b"", timeout=100, ok=(0,)):
+def command(cwd, args, data=b"", timeout=100, ok=(0,), github_host=None):
     env = dict(
         os.environ,
         GIT_TERMINAL_PROMPT="0",
@@ -186,6 +187,7 @@ def command(cwd, args, data=b"", timeout=100, ok=(0,)):
         GIT_OPTIONAL_LOCKS="0",
         GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10",
     )
+    apply_github_proxy(env, github_host)
     cp = subprocess.run(
         args,
         cwd=cwd,
@@ -202,6 +204,9 @@ def command(cwd, args, data=b"", timeout=100, ok=(0,)):
 
 
 def git(r, *args, **kw):
+    if args and args[0] in ("fetch", "push", "ls-remote") and "origin" in args:
+        if REPOS.get(r, "").startswith("github.com/"):
+            kw["github_host"] = "github.com"
     return command(
         check(r), ["git", "--literal-pathspecs", "-c", "core.quotepath=false", *args], **kw
     )
@@ -653,6 +658,7 @@ def ensure_repo(r):
             ROOT,
             ["git", "clone", "--branch", "main", "--single-branch", "--", url, str(clone)],
             timeout=300,
+            github_host="github.com" if url.startswith("https://github.com/") else None,
         )
         clone.rename(root)
     return origin(r)
@@ -832,6 +838,7 @@ def private(r):
                 check(r),
                 ["gh", "api", "repos/" + REPOS[r].split("/", 1)[1], "--jq", ".visibility"],
                 timeout=20,
+                github_host="api.github.com" if not os.getenv("GH_HOST") else None,
             )
             == "private"
         )
