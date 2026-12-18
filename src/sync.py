@@ -5,6 +5,7 @@ import core as c
 import file_changes as fc
 import journal
 import network_info
+import retention as retain
 from link import Local, Remote, copy
 
 LABEL = {"desktop": "台式机", "laptop": "笔记本"}
@@ -158,11 +159,16 @@ class Session:
                             plan["errors"].append(r + " · 无法确认私有状态，已跳过密钥")
         if mode != "git" and len(nodes) == 2:
             self.note("比对文件内容 · 首次计算 SHA-256 需要一点时间")
+            keeps = nodes["desktop"].get_rules()
             with ThreadPoolExecutor(2) as pool:
-                jobs = {side: pool.submit(n.file_scan, list(folders)) for side, n in nodes.items()}
+                jobs = {
+                    side: pool.submit(n.file_scan, list(folders), retain.watch(keeps, side))
+                    for side, n in nodes.items()
+                }
                 scans = {side: j.result() for side, j in jobs.items()}
             plan["blocked"] = filter_blocked(scans)
             plan["tree"] = sorted(set().union(*(v["dirs"] for v in scans.values())))
+            retain.protect(nodes, plan, scans, keeps)
             for key in folders:
                 if "/" in key and key not in plan["tree"]:
                     plan["errors"].append("目录已不可用 · " + key)
@@ -247,6 +253,7 @@ class Session:
             return self._resolve(plan, choices, log)
 
     def _resolve(self, plan, choices, log):
+        retain.check_plan(self.nodes, plan)
         if not choices:
             raise ValueError("请先选择处理方式")
         if len(self.nodes) != 2:
@@ -361,6 +368,7 @@ class Session:
             return self._apply(plan, allow_git, log)
 
     def _apply(self, plan, allow_git, log):
+        retain.check_plan(self.nodes, plan)
         if plan.get("errors") and (plan.get("removals") or plan.get("moves")):
             raise ValueError("扫描有错误，已停止移动和删除，请重新扫描")
         if set(plan["git"]) and allow_git and plan["online"] != (len(self.nodes) == 2):

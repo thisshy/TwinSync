@@ -767,6 +767,31 @@ def import_chat(home, job, z):
                 raise
 
 
+def check_removable(home, uid, expected, digest, recent):
+    require_idle()
+    ensure(
+        valid_id(uid) and expected and recent >= int(time.time()) - DAYS * 86400, "删除范围已变化"
+    )
+    ensure(probe(home, uid, expected, uid)[1] == digest, "待删除对话已变化，请重新扫描")
+    with closing(ro(home, STATE)) as conn:
+        ensure(
+            not conn.execute(
+                "SELECT 1 FROM threads WHERE attached_thread_parent_id=?", (uid,)
+            ).fetchone(),
+            "存在关联对话，已跳过删除",
+        )
+        if any(
+            r[1] == "parent_thread_id"
+            for r in conn.execute("PRAGMA table_info(thread_spawn_edges)")
+        ):
+            ensure(
+                not conn.execute(
+                    "SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id=?", (uid,)
+                ).fetchone(),
+                "存在子对话，已跳过删除",
+            )
+
+
 def remove_chat(home, uid, expected, digest, recent):
     """Delete one reviewed local thread. Roll the log back on SQL failure."""
     require_idle()

@@ -2,11 +2,12 @@ import json
 import sys
 
 import core as c
+import retention as retain
 from core import Stream
 from cx_launch import reopen_codex
 from cx_store import Store
 
-VERSION = "2.8.0"
+VERSION = "2.9.0"
 OPS = {
     fn.__name__: fn
     for fn in (
@@ -36,6 +37,11 @@ OPS = {
         c.base_remove,
         c.check_absent,
         c.remove_synced,
+        retain.get_rules,
+        retain.set_rules,
+        retain.check_item,
+        retain.erase_folder,
+        retain.forget_path,
     )
 }
 

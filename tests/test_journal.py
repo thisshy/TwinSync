@@ -138,11 +138,13 @@ class JournalTests(unittest.TestCase):
             dict(
                 kind="chat",
                 side=L,
+                src_id="PRIVATE_OTHER_ID",
                 src=dict(project="PRIVATE_MAIL@example.org", title="sk-PRIVATE_KEY_VALUE"),
             ),
         ]
         p = dict(rows=[dict(choices={"selected": jobs})], same={})
         for node in self.s.nodes.values():
+            node.cx_rules.return_value = {}
             node.cx_busy.return_value = False
             node.cx_export.return_value = [0]
         self.s.nodes[D].cx_commit.side_effect = [None, None, ValueError("PRIVATE_ERROR")]

@@ -3,11 +3,13 @@
 import time
 from collections import Counter
 
+import core as c
 import cx_chats as ch
 import cx_plan as cx
 import file_changes as fc
 import handoff
 import journal
+import retention as retain
 from cx_chats import ensure
 from sync import LABEL
 
@@ -16,7 +18,36 @@ PEER = fc.PEER
 REMOVE = {"drop_" + s: s for s in PEER}
 
 
+BOTH = "drop_both"
+RESTORE = "resume"
+KEEP = {"keep_" + side: side for side in PEER}
+
+
+def owner(row, action):
+    if action in KEEP:
+        return KEEP[action]
+    if action in REMOVE and len(row["meta"]) == 2:
+        return PEER[REMOVE[action]]
+    return ""
+
+
+def targets(row, action):
+    if action == BOTH:
+        return list(row["meta"])
+    if action in REMOVE:
+        return [REMOVE[action]]
+    if action in KEEP:
+        return [s for s in row["meta"] if s != KEEP[action]]
+    return []
+
+
 def caption(action):
+    if action == RESTORE:
+        return "恢复双向同步"
+    if action == BOTH:
+        return "两端删除"
+    if action in KEEP:
+        return "仅保留在" + LABEL[KEEP[action]]
     if action in REMOVE:
         return "删除 · " + LABEL[REMOVE[action]]
     if action in PEER:
@@ -24,7 +55,7 @@ def caption(action):
     return "选择操作"
 
 
-def file_rows(p):
+def file_rows(p, include_equal=False):
     ensure(p["online"] and len(p["files"]) == 2, "请确认两台电脑都在线")
     ensure(not p["errors"], " · ".join(p["errors"][:3]))
     files = p["files"]
@@ -33,15 +64,60 @@ def file_rows(p):
     counts = Counter(k.casefold() for k in keys)
     dirs = {k.casefold() for k in p.get("tree", ())}
     rows = {}
-    for key in sorted(keys - p["equal"].keys(), key=str.casefold):
+    for key in sorted(keys if include_equal else keys - p["equal"].keys(), key=str.casefold):
         if counts[key.casefold()] != 1 or key.casefold() in dirs:
             continue
         meta = {s: files[s][key] for s in PEER if key in files[s]}
-        rows[key] = dict(title=key, meta=meta, copies={s: None for s in meta})
+        same = key in p["equal"]
+        rows[key] = dict(
+            title=key, meta=meta, copies={} if same else {s: None for s in meta}, same=same
+        )
     return rows
 
 
-def chat_rows(session, only=None):
+def folder_rows(p):
+    ensure(p["online"] and len(p["files"]) == 2, "请确认两台电脑都在线")
+    ensure(not p["errors"], " · ".join(p["errors"][:3]))
+    rows = {}
+    collisions = {k.casefold() for files in p["files"].values() for k in files}
+    excluded = (
+        set(p.get("linked", ()))
+        | set(p.get("blocked", ()))
+        | {r["key"] for r in p.get("path_rules", {}).values()}
+    )
+    dirs = set().union(*p["device_dirs"].values())
+    counts = Counter(k.casefold() for k in dirs)
+    for k in sorted(dirs, key=str.casefold):
+        if k.split("/")[0] in c.REPOS or counts[k.casefold()] > 1 or k.casefold() in collisions:
+            continue
+        if any(retain.within(k, old) or retain.within(old, k) for old in excluded):
+            continue
+        rows[k] = dict(title=k, meta={}, copies={})
+    for side, folders in p["device_dirs"].items():
+        for k in folders:
+            if k in rows:
+                rows[k]["meta"][side] = {"dirs": [], "files": {}}
+
+        def ancestors(key):
+            parts = key.split("/")
+            for n in range(1, len(parts) + 1):
+                parent = rows.get("/".join(parts[:n]))
+                if parent and side in parent["meta"]:
+                    yield parent["meta"][side]
+
+        for k in folders:
+            for data in ancestors(k):
+                data["dirs"].append(k)
+        for k, info in p["files"][side].items():
+            for data in ancestors(k):
+                data["files"][k] = info
+        for row in rows.values():
+            if side in row["meta"]:
+                row["meta"][side]["dirs"].sort()
+    return rows
+
+
+def chat_rows(session, only=None, include_equal=False):
     nodes = session.nodes
     now = int(time.time())
     inv = {s: nodes[s].cx_scan(["chats"], now) for s in PEER}
@@ -49,6 +125,7 @@ def chat_rows(session, only=None):
     ids = {s: set(inv[s]["ids"]) for s in PEER}
     rows = {s: dict(inv[s]["rows"]) for s in PEER}
     keys = set(rows[D]) | set(rows[L])
+    held = set(inv[D].get("kept", ()))
     if only is not None:
         keys.intersection_update(only)
     for s in PEER:
@@ -84,7 +161,8 @@ def chat_rows(session, only=None):
             skipped += 1
             continue
         identical = len(infos) == 2 and digests[D] == digests[L]
-        if identical and infos[D]["project"].casefold() == infos[L]["project"].casefold():
+        same = identical and infos[D]["project"].casefold() == infos[L]["project"].casefold()
+        if same and not include_equal:
             continue
         copies = {}
         for s, info in infos.items():
@@ -103,73 +181,218 @@ def chat_rows(session, only=None):
                     project=info["project"],
                 )
             copies[s] = job
-        if not copies:
-            skipped += 1
-            continue
+        if same or uid in held:
+            copies = {}
+
         title = " / ".join(
             dict.fromkeys((i["project"] or "无项目") + " · " + i["title"] for i in infos.values())
         )
         result[uid] = dict(
-            title=title, meta=infos, copies=copies, hashes=digests, project_only=identical
+            title=title,
+            meta=infos,
+            copies=copies,
+            hashes=digests,
+            project_only=identical and not same,
+            same=same,
+            held=uid in held,
         )
     return result, skipped
 
 
-def scan(session, kind, scope, only=None):
+def rules_for(session):
+    node = session.nodes[D]
+    return getattr(node, "get_rules", node.cx_rules)()
+
+
+def save_rules(session, before, after):
+    if before != after:
+        node = session.nodes[D]
+        getattr(node, "set_rules", node.cx_edit_rules)(before, after)
+
+
+def scan(session, kind, scope, only=None, include_equal=False):
     ensure(set(session.nodes) == set(PEER), "手动同步需要两台电脑都在线")
-    ensure(kind in ("files", "chats"), "请选择文件或聊天")
-    data = dict(kind=kind, scope=list(scope))
-    if kind == "files":
+    ensure(kind in ("files", "folders", "chats", "rules"), "未知同步类型")
+    data = dict(kind=kind, scope=list(scope), include_equal=include_equal)
+    if kind == "rules":
+        rules = rules_for(session)
+        rows = {
+            k: dict(
+                title=retain.KINDS[r["kind"]] + " · " + r["title"], meta={r["owner"]: r}, copies={}
+            )
+            for k, r in rules.items()
+        }
+        data.update(rows=rows, skipped=0)
+    elif kind in ("files", "folders"):
         p = session.scan("files", list(scope), False, False)
-        rows = file_rows(p)
-        extra = len((set(p["files"][D]) | set(p["files"][L])) - p["equal"].keys()) - len(rows)
+        if kind == "folders":
+            rows = folder_rows(p)
+            extra = len(set().union(*p["device_dirs"].values())) - len(rows)
+        else:
+            rows = file_rows(p, include_equal)
+            extra = len(
+                (set(p["files"][D]) | set(p["files"][L]))
+                - (set() if include_equal else p["equal"].keys())
+            ) - len(rows)
         data.update(plan=p, rows=rows, skipped=extra + len(p.get("blocked", ())))
     else:
         session.note("核对最近 14 天的主对话和项目归属…")
-        rows, skipped = chat_rows(session, only)
+        rows, skipped = chat_rows(session, only, include_equal)
         data.update(rows=rows, skipped=skipped)
     return data
 
 
-def receivers(kind, choices):
-    return (
-        {REMOVE[a] if a in REMOVE else PEER[a] for a in choices.values()}
-        if kind == "chats"
-        else set()
-    )
+def receivers(kind, choices, rows=None):
+    if kind != "chats":
+        return set()
+    return {
+        s
+        for k, a in choices.items()
+        for s in ([PEER[a]] if a in PEER else targets(rows[k] if rows else {"meta": PEER}, a))
+    }
 
 
 def validate(snapshot, choices):
     ensure(choices, "还没有选择操作")
     for k, a in choices.items():
         row = snapshot["rows"].get(k)
-        ensure(
-            row and (a in row["copies"] or (a in REMOVE and REMOVE[a] in row["meta"])),
-            "选择与本次预览不符",
+        ensure(row, "选择与本次预览不符")
+        if snapshot["kind"] == "rules":
+            ensure(a == RESTORE, "请选择恢复双向同步")
+        else:
+            ensure(
+                a in row["copies"]
+                or a == BOTH
+                or KEEP.get(a) in row["meta"]
+                or REMOVE.get(a) in row["meta"],
+                "选择与本次预览不符",
+            )
+    if snapshot["kind"] == "folders":
+        selected = {k.casefold() for k in choices}
+        for key in choices:
+            ensure(
+                not retain.covered(key.rpartition("/")[0], selected),
+                "父文件夹和子文件夹不能同时选择 · " + key,
+            )
+
+
+def details(snapshot, choices):
+    lines = []
+    deletes = []
+    for k, a in choices.items():
+        row = snapshot["rows"][k]
+        name = row["title"]
+        if snapshot["kind"] == "chats":
+            name += " · " + k[-8:]
+        lines.append(caption(a) + " · " + name)
+        for side in targets(row, a):
+            prefix = LABEL[side] + " · "
+            if snapshot["kind"] == "folders":
+                meta = row["meta"][side]
+                deletes.extend(prefix + "文件夹 · " + f for f in meta["dirs"])
+                deletes.extend(prefix + f for f in sorted(meta["files"]))
+            else:
+                deletes.append(prefix + name)
+    return lines, deletes
+
+
+def preflight(session, kind, k, row, action):
+    ids = {}
+    meta = row["meta"]
+    for s, i in meta.items():
+        node = session.nodes[s]
+        if kind == "chats":
+            if s in targets(row, action):
+                node.cx_check_chat(k, i, row["hashes"][s], max(x["date"] for x in meta.values()))
+            else:
+                ensure(node.cx_probe(k, i, k)[1] == row["hashes"][s], "来源聊天已变化")
+        else:
+            ids[s] = node.check_item(kind, k, i)
+    for s in set(PEER) - meta.keys():
+        if kind == "chats":
+            session.nodes[s].cx_check_absent(k)
+        else:
+            session.nodes[s].check_absent(k)
+    return ids
+
+
+def remove_or_keep(session, kind, key, row, action, ids, log):
+    # Keep the last remaining side protected if a two-device deletion is interrupted.
+    meta = row["meta"]
+    keep = owner(row, action)
+    remove = targets(row, action)
+    token = retain.token(kind, key)
+    rules = rules_for(session)
+    guard = keep or (remove[-1] if len(remove) == 2 else "")
+    if guard:
+        rule = dict(
+            kind=kind, key=key, title=row["title"], owner=guard, identity=ids.get(guard, "")
         )
+        updated = dict(rules)
+        updated[token] = rule
+        save_rules(session, rules, updated)
+        rules = updated
+    for s in remove:
+        fc.checkpoint(session)
+        session.note("删除 · " + LABEL[s] + " · " + row["title"])
+        node = session.nodes[s]
+        try:
+            if kind == "files":
+                node.remove_synced(key, meta[s])
+            elif kind == "folders":
+                node.erase_folder(key, meta[s])
+            else:
+                node.cx_remove_chat(
+                    key, meta[s], row["hashes"][s], max(i["date"] for i in meta.values())
+                )
+        except Exception:
+            log.add("手动删除", row["title"], LABEL[s], "失败")
+            raise
+        log.add("手动删除", row["title"], LABEL[s])
+    if keep:
+        log.add("单端保留", row["title"], LABEL[keep])
+    else:
+        updated = dict(rules)
+        updated.pop(token, None)
+        save_rules(session, rules, updated)
+        if not guard and kind != "chats":
+            session.nodes[D].forget_path(key, kind == "folders")
 
 
 def execute(session, snapshot, choices, wait, cancel, notify):
     validate(snapshot, choices)
     kind, scope = snapshot["kind"], snapshot["scope"]
     session.cancel_event = cancel
-    required = receivers(kind, choices)
+    required = receivers(kind, choices, snapshot["rows"])
     if required:
         handoff.wait_idle(session, required, wait, cancel, notify)
     notify("正在核对所选版本…")
     fc.checkpoint(session)
-    session.note("写入前重新核对所选版本…")
-    fresh = scan(session, kind, scope, choices)
+    show = snapshot.get("include_equal", False)
+    fresh = scan(session, kind, scope, choices, show)
+    rows = fresh["rows"]
     for k in choices:
         ensure(
-            fresh["rows"].get(k) == snapshot["rows"][k],
+            rows.get(k) == snapshot["rows"][k],
             "扫描后已有变化，请重扫 · " + snapshot["rows"][k]["title"],
         )
     fc.checkpoint(session)
+    if kind == "rules":
+        rules = rules_for(session)
+        with journal.run("恢复双向同步", session) as log:
+            for k in choices:
+                ensure(rules.get(k) == next(iter(rows[k]["meta"].values())), "规则已变化")
+            save_rules(session, rules, {k: r for k, r in rules.items() if k not in choices})
+            for k in choices:
+                log.add("恢复双向同步", rows[k]["title"], "双向")
+        return scan(session, kind, scope)
     copies = [(k, a) for k, a in choices.items() if a in PEER]
-    deletes = [(k, REMOVE[a]) for k, a in choices.items() if a in REMOVE]
-    rows = fresh["rows"]
-    with journal.run("手动同步 · " + ("文件" if kind == "files" else "聊天"), session) as log:
+    updates = [(k, a) for k, a in choices.items() if a not in PEER]
+    ids = {}
+    for k, a in updates:
+        fc.checkpoint(session)
+        ids[k] = preflight(session, kind, k, rows[k], a)
+    with journal.run("手动同步 · " + retain.KINDS[kind], session) as log:
         if copies and kind == "files":
             plan = dict(
                 fresh["plan"],
@@ -192,36 +415,18 @@ def execute(session, snapshot, choices, wait, cancel, notify):
                 same_projects={},
             )
             cx.apply(session, plan, jobs)
-        for k, s in deletes:
+        for k, a in updates:
             fc.checkpoint(session)
-            meta = rows[k]["meta"]
-            node = session.nodes[s]
-            peer = session.nodes[PEER[s]]
-            title = rows[k]["title"]
-            session.note("删除 · " + LABEL[s] + " · " + title)
-            try:
-                if kind == "files":
-                    if len(meta) == 1:
-                        peer.check_absent(k)
-                    # Don't propagate this local-only deletion to the surviving copy.
-                    session.nodes[D].base_remove(k)
-                    node.remove_synced(k, meta[s])
-                else:
-                    if len(meta) == 1:
-                        peer.cx_check_absent(k)
-                    node.cx_remove_chat(
-                        k, meta[s], rows[k]["hashes"][s], max(i["date"] for i in meta.values())
-                    )
-            except Exception:
-                log.add("手动删除", title, LABEL[s], "失败")
-                raise
-            log.add("手动删除", title, LABEL[s])
+            if copies or len(updates) > 1:
+                ids[k] = preflight(session, kind, k, rows[k], a)
+            remove_or_keep(session, kind, k, rows[k], a, ids[k], log)
     session.note("正在复查…")
-    after = scan(session, kind, scope)
+    after = scan(session, kind, scope, include_equal=show)
     for k, a in choices.items():
         row = after["rows"].get(k)
-        if a in REMOVE:
-            ensure(not row or REMOVE[a] not in row["meta"], "删除尚未确认，请重新扫描")
+        if a in PEER:
+            ensure(not row or row.get("same"), "复查时仍有差异，请重扫 · " + rows[k]["title"])
         else:
-            ensure(not row, "复查时仍有差异，请重扫 · " + rows[k]["title"])
+            for side in targets(rows[k], a):
+                ensure(not row or side not in row["meta"], "删除尚未确认，请重新扫描")
     return after

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import core as c
 import cx_chats as ch
+import retention as retain
 from cx_chats import ensure
 
 MEM = ("memories", "memories_v2")
@@ -263,6 +264,16 @@ class Store:
         self.io = None
         self.receiving = False
 
+    def cx_rules(self):
+        return retain.load(self.state)
+
+    def cx_edit_rules(self, previous, updated):
+        retain.change(self.state, previous, updated)
+
+    def cx_check_chat(self, uid, expected, digest, recent):
+        ch.check_removable(self.home, uid, expected, digest, recent)
+        return True
+
     def cx_scan(self, flags, now):
         ensure(self.home.is_dir(), "未找到本机 Codex 数据目录")
         out = {"running": ch.running(), "files": rules_inventory(self.home, flags)}
@@ -270,6 +281,7 @@ class Store:
             out["skill_allowlist"] = skill_allowlist(self.state)
         if "chats" in flags:
             out.update(ch.catalog(self.home, now))
+            out["kept"] = [r["key"] for r in self.cx_rules().values() if r["kind"] == "chats"]
         if "memory" in flags:
             out["memory"] = memory_manifest(self.home)
         return out

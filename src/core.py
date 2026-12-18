@@ -392,7 +392,10 @@ def move_candidates(old_keys, new_keys):
         return matches
 
 
-def file_scan(folders):
+def file_scan(folders, watching=None):
+    from retention import Tracker
+
+    tracker = Tracker(watching or {})
     result = {}
     errors = []
     dirs = []
@@ -451,6 +454,7 @@ def file_scan(folders):
                         blocked.append(key)
                         continue
                     if key not in REPOS and include:
+                        tracker.check(key, p, True)
                         dirs.append(key)
                     walk(p, key, repo or key in REPOS, include)
                 elif item.is_file(follow_symlinks=False):
@@ -460,6 +464,7 @@ def file_scan(folders):
                     if repo and textpath(key):
                         continue
                     identity = file_identity(p)
+                    tracker.check(key, p, False, identity)
                     if known_ids.get(key) != identity:
                         changed_ids.append((key, identity))
                     stamp = f"{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
@@ -488,7 +493,14 @@ def file_scan(folders):
         db.commit()
     finally:
         db.close()
-    return dict(files=result, errors=errors, dirs=dirs, blocked=blocked, linked=linked)
+    return dict(
+        files=result,
+        errors=errors,
+        dirs=dirs,
+        blocked=blocked,
+        linked=linked,
+        tracked=tracker.found,
+    )
 
 
 def subfolders(key):

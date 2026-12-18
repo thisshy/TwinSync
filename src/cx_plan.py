@@ -64,6 +64,7 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None):
     rows = {s: inv[s]["rows"].copy() for s in OTHER}
     ids = {s: set(inv[s]["ids"]) for s in OTHER}
     keys = set(rows[D]) | set(rows[L])
+    keys.difference_update(inv[D].get("kept", ()))
     # Older releases generated a separate ID for each copy. Leave those copies local.
     mirrors = {twin_id(uid, side) for side in OTHER for uid in ids[side] if valid_id(uid)}
     now = int(time.time()) if now is None else now
@@ -291,6 +292,12 @@ def _apply(session, plan, jobs, log):
     nodes = session.nodes
     ensure(len(nodes) == 2, "另一台电脑离线，请重新扫描")
     ensure(jobs, "没有勾选同步内容")
+    if any(j["kind"] == "chat" for j in jobs):
+        live = nodes[D].cx_rules()
+        ensure(
+            all("chat:" + j["src_id"] not in live for j in jobs if j["kind"] == "chat"),
+            "聊天已设为单端保留，请重扫",
+        )
     allowed = [j for r in plan["rows"] for opt in r["choices"].values() for j in opt]
     ensure(all(j in allowed for j in jobs), "同步清单已改变")
     busy = [LABEL[s] for s in receivers(jobs) if nodes[s].cx_busy()]

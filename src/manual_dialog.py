@@ -44,11 +44,20 @@ class ManualDialog(QDialog):
         head.addWidget(label("手动同步", "h"))
         self.chats_only = chat
         self.kind = Picker()
-        self.kind.addItem("普通文件", "files")
+        if not chat:
+            self.kind.addItem("普通文件", "files")
+            self.kind.addItem("文件夹", "folders")
         self.kind.addItem("Codex 聊天", "chats")
-        self.kind.setCurrentIndex(int(chat))
+        self.kind.addItem("单端保留管理", "rules")
         self.kind.currentIndexChanged.connect(self.preview)
         head.addWidget(self.kind)
+        self.same = QCheckBox("显示相同项")
+        self.same.setToolTip("列出两端相同的内容，方便设为单端保留或两端删除")
+        self.same.clicked.connect(self.preview)
+        head.addWidget(self.same)
+        self.manage = button("单端保留管理", "folder", "link")
+        self.manage.clicked.connect(lambda: self.kind.setCurrentIndex(self.kind.findData("rules")))
+        head.addWidget(self.manage)
         head.addStretch()
         self.scan = button("重新扫描", "scan")
         self.scan.clicked.connect(self.preview)
@@ -67,11 +76,13 @@ class ManualDialog(QDialog):
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.filter_rows)
         bar.addWidget(self.search, 1)
-        bar.addWidget(label("批量设置可见项", "small"))
+        self.batch_widgets = [label("批量设置可见项", "small")]
+        bar.addWidget(self.batch_widgets[0])
         for side in LABEL:
             btn = button(LABEL[side] + " → " + LABEL[manual.PEER[side]])
             btn.setToolTip("只勾选来源端存在的可见项，目标独有项保留，删除须单独勾选")
             btn.clicked.connect(lambda _, s=side: self.batch(s))
+            self.batch_widgets.append(btn)
             bar.addWidget(btn)
         clear = button("清空选择")
         clear.clicked.connect(lambda: self.batch(""))
@@ -90,6 +101,7 @@ class ManualDialog(QDialog):
         for col, width in [(1, 169), (2, 169), (3, 201)]:
             tree.setColumnWidth(col, width)
         tree.itemChanged.connect(self.ticked)
+        tree.itemClicked.connect(self.edit_action)
         layout.addWidget(tree, 1)
         self.bar = QProgressBar()
         self.bar.setTextVisible(False)
@@ -126,7 +138,8 @@ class ManualDialog(QDialog):
         self.busy = busy
         for w in (self.kind, self.scan, self.tools, self.tree, self.wait, self.close_btn):
             w.setEnabled(not busy)
-        self.kind.setEnabled(not busy and not self.chats_only)
+        self.manage.setEnabled(not busy)
+        self.same.setEnabled(not busy)
         self.go.setEnabled(False)
         self.go.setText("执行所选操作")
         self.bar.setVisible(busy)
@@ -163,20 +176,33 @@ class ManualDialog(QDialog):
         kind = self.kind.currentData()
         chat = kind == "chats"
         self.wait.setVisible(chat)
-        scope = (
-            "近 14 天主对话，随来源同步项目归属"
-            if chat
-            else "普通文件 · " + ("、".join(self.scope) or "全部目录")
-        )
-        self.hint.setToolTip(scope)
-        if len(scope) > 62:
-            scope = scope[:59] + "…"
-        self.hint.setText(
-            scope + "    ·    仅执行勾选项，可用旧版本覆盖新版。删除需逐项勾选，不操作 Git。"
-        )
+        self.configure(kind)
+        include = self.same.isChecked() and kind in ("files", "chats")
         self.info.setStyleSheet("")
         self.info.setText("正在读取两端差异…")
-        self.run(lambda session, _: manual.scan(session, kind, self.scope))
+        self.run(lambda session, _: manual.scan(session, kind, self.scope, include_equal=include))
+
+    def configure(self, kind):
+        rules = kind == "rules"
+        self.same.setVisible(kind in ("files", "chats"))
+        self.manage.setVisible(not rules)
+        self.wait.setVisible(kind == "chats")
+        for widget in self.batch_widgets:
+            widget.setVisible(kind in ("files", "chats"))
+        self.tree.setHeaderLabels(["名称", "台式机", "笔记本", "操作"])
+        scope = "、".join(self.scope) or "全部目录"
+        self.hint.setToolTip(scope)
+        if len(scope) > 45:
+            scope = scope[:42] + "…"
+        tips = {
+            "files": scope
+            + "    ·    仅保留会删除另一端的副本，之后不再自动补回。可指定旧版覆盖新版。",
+            "chats": "近 14 天主对话    ·    仅保留按对话 ID 生效，改名、移动项目或续聊后仍然有效。",
+            "folders": scope
+            + "    ·    操作包含全部子目录和文件。单端保留也适用于以后新增的文件。",
+            "rules": "恢复双向同步只解除规则。下次扫描时重新比较，确认同步后才会补回副本。",
+        }
+        self.hint.setText(tips[kind])
 
     def finished_work(self, result):
         data, error = result
@@ -204,6 +230,7 @@ class ManualDialog(QDialog):
         self.search.clear()
         self.groups = {}
         self.snapshot = data
+        self.configure(data["kind"])
         with QSignalBlocker(self.tree):
             for label_text, sides in (
                 ("双方都有", set(LABEL)),
@@ -233,7 +260,17 @@ class ManualDialog(QDialog):
             if meta is None:
                 values.append("—")
                 continue
-            if self.snapshot["kind"] == "files":
+            kind = self.snapshot["kind"]
+            if kind == "folders":
+                text = f"{len(meta['files'])} 个文件   {size(sum(i[1] for i in meta['files'].values()))}"
+                values.append(text)
+                tips.append(LABEL[s] + " · " + text + f" · {len(meta['dirs']) - 1} 个子目录")
+                continue
+            if kind == "rules":
+                values.append("仅此端保留")
+                tips.append("保留位置 · " + LABEL[s])
+                continue
+            if kind == "files":
                 date, n = meta[2] / 1e9, meta[1]
                 extra = ""
             else:
@@ -249,7 +286,16 @@ class ManualDialog(QDialog):
                 + size(n)
                 + extra
             )
-        name = ("仅归属 · " if row.get("project_only") else "") + row["title"]
+        prefix = (
+            "已保留"
+            if row.get("held")
+            else "相同"
+            if row.get("same")
+            else "仅归属"
+            if row.get("project_only")
+            else ""
+        )
+        name = (prefix + " · " if prefix else "") + row["title"]
         item = QTreeWidgetItem(root, [name, *values, ""])
         item.setCheckState(0, Qt.Unchecked)
         tooltip = "\n".join(
@@ -258,18 +304,62 @@ class ManualDialog(QDialog):
         for i in range(3):
             item.setToolTip(i, tooltip)
         item.setData(0, Qt.UserRole, key)
+        self.items[key] = (item, None)
+        if self.snapshot["kind"] == "rules":
+            self.cell_text(item, manual.RESTORE)
+        elif len(self.snapshot["rows"]) > 100:
+            # Thousands of live combo boxes are expensive. Create them on first use.
+            self.cell_text(item, "")
+        else:
+            self.ensure_picker(key)
+
+    def cell_text(self, item, code):
+        item.setData(3, Qt.UserRole, code)
+        checked = item.checkState(0) == Qt.Checked
+        title = manual.caption(code)
+        if code in manual.REMOVE and not checked:
+            title = "勾选删除 · " + LABEL[manual.REMOVE[code]]
+        item.setText(3, "  " + title + ("    ▾" if code != manual.RESTORE else ""))
+        task = self.snapshot["rows"][item.data(0, Qt.UserRole)]
+        danger = checked and manual.targets(task, code)
+        item.setForeground(3, QColor("#c43737" if danger else "#" + tone(0 if code else 4)[0]))
+
+    def edit_action(self, item, col):
+        key = item.data(0, Qt.UserRole)
+        if col != 3 or key not in self.items:
+            return
+        if self.snapshot["kind"] == "rules":
+            item.setCheckState(0, Qt.Unchecked if item.checkState(0) == Qt.Checked else Qt.Checked)
+            return
+        self.ensure_picker(key).showPopup()
+
+    def ensure_picker(self, key):
+        item, pick = self.items[key]
+        if pick is not None:
+            return pick
+        row = self.snapshot["rows"][key]
+        code_before = item.data(3, Qt.UserRole) or ""
         pick = Picker()
         pick.addItem("选择操作", "")
         for code in row["copies"]:
             pick.addItem(manual.caption(code), code)
-        for s in row["meta"]:
-            code = "drop_" + s
-            pick.addItem(manual.caption(code), code)
-            pick.setItemData(pick.count() - 1, QColor("#c43737"), Qt.ForegroundRole)
+        if not row.get("held"):
+            for side in row["meta"]:
+                pick.addItem(manual.caption("keep_" + side), "keep_" + side)
+        if len(row["meta"]) == 2:
+            code = manual.BOTH
+        else:
+            code = "drop_" + next(iter(row["meta"]))
+        pick.addItem(manual.caption(code), code)
+        pick.setItemData(pick.count() - 1, QColor("#c43737"), Qt.ForegroundRole)
+        pick.setCurrentIndex(pick.findData(code_before))
+        with QSignalBlocker(self.tree):
+            item.setText(3, "")
         pick.setFixedHeight(34)
         self.tree.setItemWidget(item, 3, pick)
         self.items[key] = (item, pick)
         pick.currentIndexChanged.connect(lambda _: self.decide(key))
+        return pick
 
     def decide(self, key):
         item, pick = self.items[key]
@@ -283,12 +373,20 @@ class ManualDialog(QDialog):
         self.count()
 
     def ticked(self, item, col):
-        if col == 0 and item.checkState(0) == Qt.Checked:
-            key = item.data(0, Qt.UserRole)
-            if key in self.items and not self.items[key][1].currentData():
-                pick = self.items[key][1]
-                pick.setFocus()
-                pick.showPopup()
+        if col != 0:
+            return
+        key = item.data(0, Qt.UserRole)
+        if key not in self.items:
+            return
+        pick = self.items[key][1]
+        code = pick.currentData() if pick else item.data(3, Qt.UserRole)
+        if not pick:
+            with QSignalBlocker(self.tree):
+                self.cell_text(item, code)
+        if not code and item.checkState(0) == Qt.Checked:
+            pick = self.ensure_picker(key)
+            pick.setFocus()
+            pick.showPopup()
         self.count()
 
     def filter_rows(self, *_):
@@ -308,23 +406,31 @@ class ManualDialog(QDialog):
                 if side and (item.isHidden() or not item.parent().isExpanded()):
                     continue
                 row = self.snapshot["rows"][k]
+                if self.snapshot["kind"] == "rules":
+                    item.setCheckState(0, Qt.Unchecked)
+                    continue
                 select = side in row["copies"]
                 code = (
                     side
                     if select
                     else ("drop_" + manual.PEER[side] if side and side not in row["meta"] else "")
                 )
-                with QSignalBlocker(pick):
-                    pick.setCurrentIndex(pick.findData(code))
                 item.setCheckState(0, Qt.Checked if select else Qt.Unchecked)
+                if pick:
+                    with QSignalBlocker(pick):
+                        pick.setCurrentIndex(pick.findData(code))
+                else:
+                    self.cell_text(item, code)
         self.count()
 
     def choices(self):
-        return {
-            k: p.currentData()
-            for k, (i, p) in self.items.items()
-            if i.checkState(0) == Qt.Checked and p.currentData()
-        }
+        picked = {}
+        for k, (item, p) in self.items.items():
+            if item.checkState(0) == Qt.Checked:
+                code = p.currentData() if p else item.data(3, Qt.UserRole)
+                if code:
+                    picked[k] = code
+        return picked
 
     def count(self):
         if self.busy or not self.snapshot:
@@ -338,7 +444,9 @@ class ManualDialog(QDialog):
                 hidden += 1
             if not action and item.checkState(0) == Qt.Checked:
                 pending += 1
-            danger = action in manual.REMOVE
+            if pick is None:
+                continue
+            danger = bool(manual.targets(self.snapshot["rows"][k], action))
             code = pick.currentData()
             if code in manual.REMOVE:
                 desc = (
@@ -356,9 +464,13 @@ class ManualDialog(QDialog):
             for a in LABEL
             if a in selected.values()
         ]
-        deletes = sum(a in manual.REMOVE for a in selected.values())
+        for code in (*manual.KEEP, manual.RESTORE):
+            amount = list(selected.values()).count(code)
+            if amount:
+                counts.append(f"{manual.caption(code)} {amount} 项")
+        deletes = sum(len(manual.targets(self.snapshot["rows"][k], a)) for k, a in selected.items())
         if deletes:
-            counts.append(f"永久删除 {deletes} 项")
+            counts.append(f"将删除 {deletes} 份")
         if hidden:
             counts.append(f"含隐藏 {hidden} 项")
         if pending:
@@ -367,10 +479,16 @@ class ManualDialog(QDialog):
             counts.append(f"跳过 {self.snapshot['skipped']} 项")
         self.info.setText(
             "    ·    ".join(counts)
-            or ("选择一行的操作，或批量指定来源。" if self.items else "当前范围没有可处理的差异。")
+            or (
+                ("勾选要恢复的规则。" if self.items else "暂无单端保留规则。")
+                if self.snapshot["kind"] == "rules"
+                else ("逐项选择要执行的操作。" if self.items else "当前范围没有可处理的差异。")
+            )
         )
         self.info.setStyleSheet("color:#c43737" if deletes else "")
-        self.go.setText(f"执行所选操作（{n}）")
+        self.go.setText(
+            ("恢复双向同步" if self.snapshot["kind"] == "rules" else "执行所选操作") + f"（{n}）"
+        )
         self.go.setEnabled(bool(n) and not pending)
 
     def apply(self):
@@ -379,23 +497,27 @@ class ManualDialog(QDialog):
             return
         snap = self.snapshot
         wait = self.wait.isChecked()
-        details = []
-        deletes = []
-        dual = False
-        for k, a in choices.items():
-            row = snap["rows"][k]
-            name = row["title"]
-            if snap["kind"] == "chats":
-                name += " · " + k[-8:]
-            line = manual.caption(a) + " · " + name
-            details.append(line)
-            if a in manual.REMOVE:
-                deletes.append(line)
-                dual |= len(row["meta"]) == 2
-        msg = [self.info.text(), "指定来源优先，即使版本更旧。覆盖和删除均不留备份。"]
-        if dual:
-            msg.append("只删除指定设备上的副本。另一端仍有副本时，后续自动同步可能重新补回。")
-        need = manual.receivers(snap["kind"], choices)
+        try:
+            manual.validate(snap, choices)
+        except ValueError as exc:
+            self.info.setText(str(exc))
+            return
+        details, deletes = manual.details(snap, choices)
+        msg = [self.info.text()]
+        if snap["kind"] == "rules":
+            msg.append("只解除勾选的保留规则，不会立刻复制或删除内容。")
+        else:
+            if any(a in manual.KEEP for a in choices.values()):
+                msg.append(
+                    "只保留指定设备的现有内容，另一端独有的内容也会删除。可在「单端保留管理」解除规则。"
+                )
+            if any(a == manual.BOTH for a in choices.values()):
+                msg.append("两端删除会永久删除两台设备上的所选内容。")
+            if any(a in LABEL for a in choices.values()):
+                msg.append("按指定来源覆盖，即使旧版本也会生效。")
+            if deletes or any(a in LABEL for a in choices.values()):
+                msg.append("覆盖和删除均不留备份。")
+        need = manual.receivers(snap["kind"], choices, snap["rows"])
         if need:
             msg.append(
                 ("等待退出后继续，请退出" if wait else "请先退出")
