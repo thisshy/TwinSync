@@ -90,6 +90,10 @@ class CodexDialog(QDialog):
         self.backup.clicked.connect(self.backups)
         head.addWidget(self.backup)
         self.backup.setVisible(c.has_legacy_backups(*c.CODEX_BACKUP_DIRS))
+        self.manual_btn = button("手动同步", "sync")
+        self.manual_btn.setVisible(not switch)
+        self.manual_btn.clicked.connect(self.open_manual)
+        head.addWidget(self.manual_btn)
         self.scan = button("扫描差异", "scan")
         self.scan.clicked.connect(self.preview)
         head.addWidget(self.scan)
@@ -183,6 +187,19 @@ class CodexDialog(QDialog):
         self.reset()
         if switch:
             QTimer.singleShot(0, self, self.preview)
+
+    def open_manual(self):
+        if self.busy:
+            return
+        from manual_dialog import ManualDialog
+
+        dialog = ManualDialog(self, [], True)
+        dialog.exec()
+        if dialog.changed_data:
+            self.changed_data = True
+            self.reset()
+            self.summary.setText("手动操作已结束，请重新扫描。")
+        dialog.deleteLater()
 
     def backups(self):
         if self.busy:
@@ -306,6 +323,7 @@ class CodexDialog(QDialog):
             self.reopen,
             self.details,
             self.backup,
+            self.manual_btn,
         ):
             w.setEnabled(not value)
         self.go.setEnabled(False)

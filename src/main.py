@@ -215,6 +215,10 @@ class Window(QMainWindow):
         self.scope_title()
         bar.addWidget(self.mode)
         bar.addWidget(self.scope)
+        self.manual_btn = button("手动同步", "sync")
+        self.manual_btn.setToolTip("指定普通文件或 Codex 聊天的覆盖方向，单独删除所选副本")
+        self.manual_btn.clicked.connect(self.open_manual)
+        bar.addWidget(self.manual_btn)
         bar.addWidget(self.switch)
         bar.addStretch()
         self.private = label("允许提交私有库密钥", "strong")
@@ -523,6 +527,22 @@ class Window(QMainWindow):
             if self.plan:
                 self.files.rebuild()
 
+    def open_manual(self):
+        if self.busy:
+            return
+        from manual_dialog import ManualDialog
+
+        self.pulse.stop()
+        try:
+            dialog = ManualDialog(self, self.selection)
+            dialog.exec()
+            if dialog.changed_data:
+                self.reset()
+                self.summary.setText("手动操作已结束，请重新扫描以更新自动同步清单。")
+            dialog.deleteLater()
+        finally:
+            self.pulse.start()
+
     def open_codex(self, switch=False):
         if self.busy:
             return
@@ -582,6 +602,7 @@ class Window(QMainWindow):
             self.vault,
             self.codex,
             self.switch,
+            self.manual_btn,
             self.filePane,
             self.confPane,
         ):
@@ -657,6 +678,7 @@ class Window(QMainWindow):
             self.vault,
             self.codex,
             self.switch,
+            self.manual_btn,
             self.filePane,
             self.confPane,
         ):

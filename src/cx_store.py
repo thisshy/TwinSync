@@ -277,6 +277,17 @@ class Store:
     def cx_counterparts(self, ids, now):
         return ch.catalog(self.home, now, ids)["rows"]
 
+    def cx_check_absent(self, uid):
+        ensure(ch.valid_id(uid), "无效对话编号")
+        with closing(ch.ro(self.home, ch.STATE)) as db:
+            ensure(
+                not db.execute("SELECT 1 FROM threads WHERE id=?", (uid,)).fetchone(),
+                "另一端出现同一对话，请重扫",
+            )
+
+    def cx_remove_chat(self, uid, expected, digest, recent):
+        ch.remove_chat(self.home, uid, expected, digest, recent)
+
     def cx_project(self, job):
         ch.set_project(self.home, job)
 

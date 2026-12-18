@@ -152,6 +152,27 @@ def update_order(a, b):
     return (x > y) - (x < y)
 
 
+def manual_pair(job):
+    """Only a reviewed full replacement may override update order."""
+    side = job.get("manual_from")
+    if not side:
+        return False
+    ensure(
+        side in ("desktop", "laptop")
+        and side == job.get("side")
+        and job.get("fork")
+        and job.get("dst")
+        and job["src_id"] == job["dest_id"]
+        and not job.get("offset"),
+        "手动覆盖必须对应已核对的同一条聊天",
+    )
+    ensure(
+        max(job["src"]["date"], job["dst"]["date"]) >= int(time.time()) - DAYS * 86400,
+        "对话已超出两周",
+    )
+    return True
+
+
 def validate_fork(job):
     src, dst = job["src"], job["dst"]
     ensure(
@@ -159,7 +180,7 @@ def validate_fork(job):
         "分叉覆盖必须对应同一条已有对话",
     )
     ensure(src["owner"] == dst["owner"], "分叉对话的账号不一致")
-    ensure(update_order(src, dst) > 0, "来源并非更新的对话，已停止覆盖")
+    ensure(manual_pair(job) or update_order(src, dst) > 0, "来源并非更新的对话，已停止覆盖")
     hashes = job["fork"]
     ensure(
         hashes["src"] != hashes["dst"]
@@ -185,7 +206,10 @@ def validate_destination(home, job):
                 job["src_id"] == job["dest_id"] and owner == job["dst"]["owner"],
                 "对话编号或账号不匹配",
             )
-            ensure(update_order(job["src"], job["dst"]) >= 0, "来源对话早于目标，已停止覆盖")
+            ensure(
+                manual_pair(job) or update_order(job["src"], job["dst"]) >= 0,
+                "来源对话早于目标，已停止覆盖",
+            )
         match(job.get("project", job["src"]["project"]), projects(state, settings(side)))
 
 
@@ -238,7 +262,7 @@ def match(name, mapping):
     return keys[0]
 
 
-def assign_project(conn, ui, uid, key):
+def assign_project(conn, ui, uid, key, *, removing=False):
     ui[ASSIGN].pop(uid, None)
     ui[HOSTS].pop(uid, None)
     ui[LOOSE] = [i for i in ui[LOOSE] if i != uid]
@@ -249,7 +273,7 @@ def assign_project(conn, ui, uid, key):
         ui[ASSIGN][uid] = {"projectKind": "local", "projectId": key}
         ui[HOSTS][uid] = "local"
         ui[ORDER].setdefault(key, {}).setdefault("threadIds", []).insert(0, uid)
-    else:
+    elif not removing:
         ui[LOOSE].append(uid)
     for k in (ASSIGN, LOOSE, HOSTS, ORDER):
         conn.execute(
@@ -439,7 +463,7 @@ def data_rows(home, uid):
 
 def export_chat(home, job, z):
     uid, dst = job["src_id"], job["dest_id"]
-    f = single(home, uid, job["src"])
+    f = single(home, uid, job["src"], allow_old=manual_pair(job))
     ensure(valid_id(dst), "无效对话编号")
     prefix = job.get("offset", 0)
     rows = data_rows(home, uid)
@@ -472,7 +496,7 @@ def export_chat(home, job, z):
             dict(hash=sha.hexdigest(), size=n, rows=rows), separators=(",", ":"), ensure_ascii=False
         ),
     )
-    single(home, uid, job["src"])
+    single(home, uid, job["src"], allow_old=manual_pair(job))
 
 
 def local_cwd(root, uid, h, project):
@@ -588,7 +612,7 @@ def import_chat(home, job, z):
     )
     ensure(
         h["id"] == uid
-        and eligible(h, int(time.time()) - DAYS * 86400)
+        and eligible(h, 0 if manual_pair(job) else int(time.time()) - DAYS * 86400)
         and len(data["threads"]) == 1,
         "只允许导入最近两周的主对话",
     )
@@ -741,3 +765,69 @@ def import_chat(home, job, z):
             except Exception:
                 conn.rollback()
                 raise
+
+
+def remove_chat(home, uid, expected, digest, recent):
+    """Delete one reviewed local thread. Roll the log back on SQL failure."""
+    require_idle()
+    ensure(
+        valid_id(uid) and expected and recent >= int(time.time()) - DAYS * 86400, "删除范围已变化"
+    )
+    f = single(home, uid, expected, allow_old=True)
+    with c.staging_dir(f.parent) as tmp, closing(connect_target(home)) as conn:
+        old = tmp / "old"
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            ui = settings(conn, "sidebar.")
+            row = conn.execute("SELECT * FROM threads WHERE id=?", (uid,)).fetchone()
+            check_target(conn, row, expected, ui, projects(conn, ui))
+            ensure(
+                not expected["owner"] or latest_owner(conn) == expected["owner"], "对话账号不一致"
+            )
+            ensure(
+                not conn.execute(
+                    "SELECT 1 FROM threads WHERE attached_thread_parent_id=?", (uid,)
+                ).fetchone(),
+                "存在关联对话，已跳过删除",
+            )
+            if any(
+                r[1] == "parent_thread_id"
+                for r in conn.execute("PRAGMA table_info(thread_spawn_edges)")
+            ):
+                ensure(
+                    not conn.execute(
+                        "SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id=?", (uid,)
+                    ).fetchone(),
+                    "存在子对话，已跳过删除",
+                )
+            ensure(
+                file_for(home, row) == f and probe(home, uid, expected, uid)[1] == digest,
+                "待删除的对话已变化",
+            )
+            assign_project(conn, ui, uid, None, removing=True)
+            pinned = conn.execute(
+                "SELECT value FROM sidebar.settings WHERE scope='global' AND key='pinned-thread-ids'"
+            ).fetchone()
+            if pinned:
+                pins = json.loads(pinned[0])
+                if isinstance(pins, list) and uid in pins:
+                    conn.execute(
+                        "UPDATE sidebar.settings SET value=? WHERE scope='global' AND key='pinned-thread-ids'",
+                        (json.dumps([x for x in pins if x != uid]),),
+                    )
+            for table in reversed(TABLES[1:]):
+                prefix = "history." if table in H_TABLES else "main."
+                conn.execute("DELETE FROM " + prefix + table + " WHERE thread_id=?", (uid,))
+            if conn.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='thread_read_receipts'"
+            ).fetchone():
+                conn.execute("DELETE FROM thread_read_receipts WHERE thread_id=?", (uid,))
+            conn.execute("DELETE FROM threads WHERE id=?", (uid,))
+            require_idle()
+            f.rename(old)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            if old.exists():
+                old.rename(f)
+            raise
