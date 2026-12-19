@@ -109,13 +109,20 @@ def ro(home, name):
 
 def compatible(state, hist):
     parts = []
-    for conn, tables, version in [(state, TABLES[:2], 64), (hist, H_TABLES, 10)]:
+    for conn, tables, versions in [(state, TABLES[:2], (64,)), (hist, H_TABLES, (10, 11))]:
         v = conn.execute("SELECT max(version) FROM _sqlx_migrations WHERE success=1").fetchone()[0]
-        ensure(v == version, "Codex 索引版本变动，暂不导入聊天。请先核对兼容性。")
-        for t in tables:
-            cols = [r[1] for r in conn.execute("PRAGMA table_info(" + t + ")")]
+        label = "主索引" if conn is state else "聊天历史索引"
+        ensure(v in versions, f"Codex {label}版本 {v} 尚未验证，已暂停聊天同步。")
+        parts.append(v)
+        for table in tables:
+            cols = [(r[1], r[2].upper()) for r in conn.execute(f"PRAGMA table_info({table})")]
             ensure(cols, "缺少 Codex 索引表")
-            parts.append((t, cols))
+            if table == "thread_history_projection_state":
+                # v11 adds two nullable fields. Preserve them with the full projection row.
+                revision = {"items_revision": "TEXT", "items_revision_byte_offset": "INTEGER"}
+                found = {name: kind for name, kind in cols if name in revision}
+                ensure(found == (revision if v == 11 else {}), "Codex 聊天历史索引与版本不符")
+            parts.append((table, cols))
     return hashlib.sha256(repr(parts).encode()).hexdigest()
 
 
@@ -306,7 +313,7 @@ def eligible(row, cutoff):
         and row["archived_at"] is None
         and row["updated_at"] >= cutoff
         and row["source"] in ("cli", "vscode", "appServer")
-        and row["thread_source"] in (None, "user")
+        and row["thread_source"] in (None, "user", "agent_created_thread")
         and not row["attached_thread_parent_id"]
         and not row["agent_role"]
         and not row["agent_path"]

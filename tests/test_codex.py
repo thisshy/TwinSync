@@ -135,6 +135,74 @@ class CodexTests(unittest.TestCase):
                 self.assertFalse((node.state / folder).exists())
             self.assertFalse(list(node.home.rglob(".twinsync-*")))
 
+    def history_v11(self, home):
+        sql(home, chat.HISTORY, "UPDATE _sqlx_migrations SET version=11")
+        sql(home, chat.HISTORY, "DROP TABLE thread_history_projection_state")
+        sql(
+            home,
+            chat.HISTORY,
+            """CREATE TABLE thread_history_projection_state(
+            thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER NOT NULL,
+            next_rollout_ordinal INTEGER NOT NULL, items_revision TEXT,
+            items_revision_byte_offset INTEGER)""",
+        )
+
+    def test_agent_main_history_v11_roundtrip(self):
+        import manual_sync
+
+        for home in (self.d, self.l):
+            self.history_v11(home)
+        uid = seed(self.d, project=True, compressed=True)
+        sql(self.d, chat.STATE, "UPDATE threads SET thread_source='agent_created_thread'")
+        sql(
+            self.d,
+            chat.HISTORY,
+            "INSERT INTO thread_history_projection_state VALUES(?,100,3,'revision-1',90)",
+            uid,
+        )
+        manual, skipped = manual_sync.chat_rows(self.s)
+        self.assertEqual((set(manual), skipped), ({uid}, 0))
+        self.assertEqual(self.apply(self.scan()), 1)
+        self.assertEqual(
+            sql(self.l, chat.STATE, "SELECT id,thread_source,project_id FROM threads"),
+            [(uid, "agent_created_thread", "laptopserver")],
+        )
+        query = "SELECT * FROM thread_history_projection_state"
+        self.assertEqual(sql(self.l, chat.HISTORY, query), [(uid, 100, 3, "revision-1", 90)])
+        self.assertFalse(jobs(self.scan()))
+
+    def test_agent_main_only(self):
+        active = seed(self.d)
+        for field, value in (
+            ("attached_thread_parent_id", active),
+            ("agent_role", "worker"),
+            ("agent_path", "/root/child"),
+            ("archived", 1),
+            ("archived_at", 10),
+        ):
+            child = seed(self.d)
+            sql(self.d, chat.STATE, f"UPDATE threads SET {field}=? WHERE id=?", value, child)
+        child = seed(self.d)
+        sql(self.d, chat.STATE, "INSERT INTO thread_spawn_edges VALUES(?)", child)
+        seed(self.d, age=15 * 86400)
+        sql(self.d, chat.STATE, "UPDATE threads SET thread_source='agent_created_thread'")
+        self.assertEqual([job["src_id"] for job in jobs(self.scan())], [active])
+        sql(self.d, chat.STATE, "UPDATE threads SET thread_source='subagent' WHERE id=?", active)
+        self.assertFalse(jobs(self.scan()))
+
+    def test_incompatible_history_versions_stop_before_transfer(self):
+        seed(self.d)
+        self.history_v11(self.d)
+        with self.assertRaisesRegex(ValueError, "数据库结构不一致"):
+            self.scan()
+        sql(self.l, chat.HISTORY, "UPDATE _sqlx_migrations SET version=11")
+        with self.assertRaisesRegex(ValueError, "索引与版本不符"):
+            self.scan()
+        sql(self.l, chat.HISTORY, "UPDATE _sqlx_migrations SET version=12")
+        with self.assertRaisesRegex(ValueError, "版本 12"):
+            self.scan()
+        self.assertEqual(sql(self.l, chat.STATE, "SELECT COUNT(*) FROM threads"), [(0,)])
+
     def test_sidebar_wins_and_ids_are_local(self):
         grouped = seed(self.d, project=True)
         loose = seed(self.l)
