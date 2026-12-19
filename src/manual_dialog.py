@@ -24,6 +24,62 @@ from sync import LABEL, size
 from sync_confirmation import confirm_sync
 
 
+class SkippedChats(QDialog):
+    def __init__(self, parent, rows):
+        super().__init__(parent)
+        self.setWindowTitle("TwinSync  ·  跳过的聊天")
+        self.resize(890, 465)
+        self.setMinimumSize(640, 320)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+        head = QHBoxLayout()
+        head.addWidget(mark("branch", 0, 36, 18))
+        head.addWidget(label(f"跳过的聊天  ·  {len(rows)} 条", "h"))
+        head.addStretch()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索聊天、项目或原因")
+        self.search.setClearButtonEnabled(True)
+        self.search.setMinimumWidth(260)
+        head.addWidget(self.search)
+        layout.addLayout(head)
+        self.tree = QTreeWidget()
+        self.tree.setRootIsDecorated(False)
+        self.tree.setHeaderLabels(["聊天", "项目", "跳过原因"])
+        self.tree.setColumnWidth(0, 265)
+        self.tree.setColumnWidth(1, 154)
+        self.tree.setWordWrap(True)
+        self.tree.setTextElideMode(Qt.ElideNone)
+        self.tree.setStyleSheet("QTreeWidget::item { padding: 9px 4px; }")
+        for row in rows:
+            values = [row[k] for k in ("title", "project", "reason")]
+            item = QTreeWidgetItem(self.tree, values)
+            for i, value in enumerate(values):
+                item.setToolTip(i, value)
+        layout.addWidget(self.tree, 1)
+        foot = QHBoxLayout()
+        self.tip = label("这些聊天不会参与本次操作。处理原因后可重新扫描。", "small")
+        foot.addWidget(self.tip, 1)
+        close = button("关闭")
+        close.clicked.connect(self.accept)
+        foot.addWidget(close)
+        layout.addLayout(foot)
+        self.search.textChanged.connect(self.filter_rows)
+        recolor_buttons(self)
+
+    def filter_rows(self, text):
+        query = text.strip().casefold()
+        shown = 0
+        for index in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(index)
+            visible = any(query in item.text(col).casefold() for col in range(3))
+            item.setHidden(not visible)
+            shown += visible
+        self.tip.setText(
+            f"找到 {shown} 条聊天" if query else "这些聊天不会参与本次操作。处理原因后可重新扫描。"
+        )
+
+
 class ManualDialog(QDialog):
     def __init__(self, parent, scope, chat=False):
         super().__init__(parent)
@@ -119,6 +175,10 @@ class ManualDialog(QDialog):
         self.note = label("", "small")
         foot.addWidget(self.note)
         foot.addStretch()
+        self.skipped_btn = button("查看跳过")
+        self.skipped_btn.clicked.connect(self.show_skipped)
+        self.skipped_btn.hide()
+        foot.addWidget(self.skipped_btn)
         self.stop = button("取消同步")
         self.stop.clicked.connect(self.cancel_run)
         foot.addWidget(self.stop)
@@ -138,6 +198,7 @@ class ManualDialog(QDialog):
         self.busy = busy
         for w in (self.kind, self.scan, self.tools, self.tree, self.wait, self.close_btn):
             w.setEnabled(not busy)
+        self.skipped_btn.setEnabled(not busy)
         self.manage.setEnabled(not busy)
         self.same.setEnabled(not busy)
         self.go.setEnabled(False)
@@ -166,9 +227,15 @@ class ManualDialog(QDialog):
             self.bar.setValue(min(1000, int(1000 * sent / total)))
             self.note.setText(f"{size(sent)} / {size(total)}   {size(rate)}/s")
 
+    def show_skipped(self):
+        rows = (self.snapshot or {}).get("skip_details")
+        if not self.busy and rows:
+            SkippedChats(self, rows).exec()
+
     def preview(self, *_):
         if self.busy:
             return
+        self.skipped_btn.hide()
         self.snapshot = None
         self.items.clear()
         self.tree.clear()
@@ -230,6 +297,8 @@ class ManualDialog(QDialog):
         self.search.clear()
         self.groups = {}
         self.snapshot = data
+        self.skipped_btn.setVisible(bool(data.get("skip_details")))
+        self.skipped_btn.setText(f"查看跳过（{len(data.get('skip_details', []))}）")
         self.configure(data["kind"])
         with QSignalBlocker(self.tree):
             for label_text, sides in (

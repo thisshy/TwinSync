@@ -14,6 +14,7 @@ from pathlib import Path
 
 import core as c
 import cx_chats as ch
+import cx_transfer
 import retention as retain
 from cx_chats import ensure
 
@@ -262,7 +263,7 @@ class Store:
         self.state = state or c.STATE
         self.temp = None
         self.io = None
-        self.receiving = False
+        self.partial = None
 
     def cx_rules(self):
         return retain.load(self.state)
@@ -338,6 +339,7 @@ class Store:
         os.replace(tmp, out)
 
     def cx_clear(self):
+        self.partial = None
         if self.io:
             self.io.close()
         self.io = None
@@ -373,11 +375,35 @@ class Store:
     def cx_pull(self):
         return self.io.read(2 * 1024 * 1024)
 
-    def cx_receive(self):
-        self.io = (self.scratch() / "payload.zip").open("xb")
+    def cx_receive(self, uid=None, meta=None):
+        self.cx_clear()
+        if uid is None:
+            self.io = (self.scratch() / "payload.zip").open("xb")
+            return
+        ensure(ch.valid_id(uid), "无效对话编号")
+        self.io = cx_transfer.open_part(self.state, uid, meta)
+        self.partial = (uid, meta)
+        offset = self.io.tell()
+        return [offset, cx_transfer.prefix(self.io, offset)]
+
+    def cx_seek(self, offset, digest):
+        ensure(self.io and self.io.mode == "rb" and offset > 0, "没有可续传的聊天包")
+        if cx_transfer.prefix(self.io, offset) == digest:
+            return True
+        self.io.seek(0)
+        return False
+
+    def cx_restart(self):
+        ensure(self.partial and self.io and not self.io.closed, "没有待接收的聊天包")
+        self.io.seek(0)
+        self.io.truncate(0)
 
     def cx_push(self, data):
+        if self.partial:
+            ensure(self.io.tell() + len(data) <= self.partial[1][0], "聊天包超出预期大小")
         self.io.write(data)
+        if self.partial:
+            self.io.flush()
 
     def import_files(self, items, z):
         ensure(set(items) == set(z.namelist()) and len(items) == len(z.namelist()), "清单不匹配")
@@ -422,6 +448,17 @@ class Store:
                 raise
 
     def cx_commit(self, job, meta):
+        if not self.partial:
+            return self._commit(job, meta)
+        ensure(job["kind"] == "chat" and self.partial == (job["dest_id"], meta), "聊天包不匹配")
+        part = Path(self.io.name)
+        try:
+            return self._commit(job, meta)
+        finally:
+            self.cx_clear()
+            part.unlink(missing_ok=True)
+
+    def _commit(self, job, meta):
         pack = Path(self.io.name)
         self.io.close()
         ensure([pack.stat().st_size, c.hashfile(pack)] == meta, "传输不完整，未写入")

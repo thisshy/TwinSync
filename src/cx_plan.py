@@ -5,6 +5,7 @@ import uuid
 from collections import defaultdict
 
 import core as c
+import cx_transfer
 import journal
 from cx_chats import ensure, match, project_hash, update_order, valid_id
 from cx_store import filetype, skill_allowed
@@ -323,8 +324,9 @@ def _apply(session, plan, jobs, log):
                 b.cx_project(job)
             else:
                 meta = a.cx_export(job)
-                b.cx_receive()
-                sent = 0
+                sent = cx_transfer.begin(a, b, job, meta)
+                if sent:
+                    session.note(f"{title} · 从 {sent / meta[0]:.0%} 处续传聊天")
                 rate = Rate()
                 last = 0
                 while sent < meta[0]:
@@ -360,12 +362,17 @@ def _apply(session, plan, jobs, log):
         except Exception as exc:
             if not committed:
                 log.codex(job, False)
-            raise RuntimeError(f"已完成 {done} 项，第 {idx} 项未确认，请重扫。{exc}") from exc
+            hint = ""
+            if job["kind"] == "chat" and isinstance(exc, (ConnectionError, TimeoutError)):
+                hint = "重新扫描并确认同一对话后，将从有效断点续传。"
+            raise RuntimeError(f"已完成 {done} 项，第 {idx} 项未确认，请重扫。{hint}{exc}") from exc
         finally:
-            try:
-                a.cx_clear()
-            finally:
-                b.cx_clear()
+            for node in (a, b):
+                try:
+                    node.cx_clear()
+                except (ConnectionError, TimeoutError):
+                    # A closed SSH pipe must not hide the original error or skip local cleanup.
+                    pass
     if same_projects:
         nodes[D].cx_record_projects(same_projects)
     if plan["same"]:

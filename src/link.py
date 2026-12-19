@@ -5,6 +5,7 @@ import threading
 from pathlib import Path
 
 import core as c
+import network_info
 from worker import OPS, VERSION, Store
 
 
@@ -37,26 +38,11 @@ def worker_command(folder, frozen):
 
 
 class Remote:
-    def __init__(self):
+    def __init__(self, seconds=12):
         host = c.CONFIG["peer"]
         location = c.CONFIG.get("remote_dir") or c.HOME
         cmd = worker_command(Path(location), getattr(sys, "frozen", False))
-        ssh = [
-            "ssh.exe",
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ConnectTimeout=8",
-            "-o",
-            "ServerAliveInterval=12",
-            "-o",
-            "ServerAliveCountMax=3",
-            host,
-            cmd,
-        ]
+        ssh = ["ssh.exe", *network_info.ssh_options(seconds), host, cmd]
         self.p = subprocess.Popen(
             ssh,
             stdin=subprocess.PIPE,
@@ -71,6 +57,9 @@ class Remote:
                 self.error.append(s.decode("utf-8", "replace")[:400])
 
         threading.Thread(target=collect, daemon=True).start()
+        deadline = threading.Timer(seconds + 20, self.p.kill)
+        deadline.daemon = True
+        deadline.start()
         try:
             hi = self.hello()
             if (
@@ -84,6 +73,8 @@ class Remote:
         except Exception:
             self.stop()
             raise
+        finally:
+            deadline.cancel()
 
     def call(self, name, *args):
         chunk = b""
@@ -104,7 +95,10 @@ class Remote:
         if isinstance(val, dict) and "error" in val and len(val) == 1:
             raise RuntimeError(val["error"])
         if name in ("read", "cx_pull"):
-            return self.p.stdout.read(size)
+            chunk = self.p.stdout.read(size)
+            if len(chunk) != size:
+                raise ConnectionError("传输中断，数据块不完整")
+            return chunk
         return val
 
     def __getattr__(self, name):

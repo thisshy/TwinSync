@@ -117,7 +117,7 @@ def folder_rows(p):
     return rows
 
 
-def chat_rows(session, only=None, include_equal=False):
+def chat_rows(session, only=None, include_equal=False, details=None):
     nodes = session.nodes
     now = int(time.time())
     inv = {s: nodes[s].cx_scan(["chats"], now) for s in PEER}
@@ -136,29 +136,47 @@ def chat_rows(session, only=None, include_equal=False):
             rows[s].update(nodes[s].cx_counterparts(sorted(missing), now))
     result = {}
     skipped = 0
+    archived = {s: set(inv[s].get("archived", ())) for s in PEER}
     for uid in sorted(
         keys, key=lambda k: max(rows[s].get(k, {}).get("date", 0) for s in PEER), reverse=True
     ):
         fc.checkpoint(session)
         infos = {s: rows[s][uid] for s in PEER if uid in rows[s]}
-        if (
-            not ch.valid_id(uid)
-            or not infos
-            or any(uid in ids[s] and s not in infos for s in PEER)
-            or any(i.get("reason") for i in infos.values())
-        ):
+        problems = []
+        if not ch.valid_id(uid) or not infos:
+            problems.append("对话编号或索引无效")
+        for side in PEER:
+            if uid in ids[side] and side not in infos:
+                why = "已归档" if uid in archived[side] else "附属对话或暂不支持的类型"
+                problems.append(f"{LABEL[side]} · {why}")
+            elif reason := infos.get(side, {}).get("reason"):
+                problems.append(f"{LABEL[side]} · {reason}")
+        if not problems:
+            owners = {i["owner"] for i in infos.values()}
+            if len(owners) != 1 or any(
+                owner and any(inv[s]["owner"] != owner for s in PEER) for owner in owners
+            ):
+                problems.append("两端对话所属账号不一致")
+        digests = {}
+        if not problems:
+            for side, info in infos.items():
+                try:
+                    digests[side] = nodes[side].cx_probe(uid, info, uid)[1]
+                except ConnectionError:
+                    raise
+                except (OSError, ValueError, RuntimeError) as error:
+                    problems.append(f"{LABEL[side]} · 核验失败，{str(error)[:150]}")
+        if problems:
             skipped += 1
-            continue
-        owners = {i["owner"] for i in infos.values()}
-        if len(owners) != 1 or any(
-            owner and any(inv[s]["owner"] != owner for s in PEER) for owner in owners
-        ):
-            skipped += 1
-            continue
-        try:
-            digests = {s: nodes[s].cx_probe(uid, i, uid)[1] for s, i in infos.items()}
-        except (OSError, ValueError, RuntimeError):
-            skipped += 1
+            if details is not None:
+                display = max(infos.values(), key=lambda r: r["date"], default={})
+                details.append(
+                    dict(
+                        title=display.get("title") or "未命名对话",
+                        project=display.get("project") or "无项目",
+                        reason=" / ".join(problems),
+                    )
+                )
             continue
         identical = len(infos) == 2 and digests[D] == digests[L]
         same = identical and infos[D]["project"].casefold() == infos[L]["project"].casefold()
@@ -237,7 +255,8 @@ def scan(session, kind, scope, only=None, include_equal=False):
         data.update(plan=p, rows=rows, skipped=extra + len(p.get("blocked", ())))
     else:
         session.note("核对最近 14 天的主对话和项目归属…")
-        rows, skipped = chat_rows(session, only, include_equal)
+        data["skip_details"] = []
+        rows, skipped = chat_rows(session, only, include_equal, data["skip_details"])
         data.update(rows=rows, skipped=skipped)
     return data
 

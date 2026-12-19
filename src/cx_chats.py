@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 
 import core as c
+import cx_transfer
 
 try:
     from compression import zstd
@@ -107,12 +108,50 @@ def ro(home, name):
     return conn
 
 
+# Verified on both installations. An unrelated migration may change the version
+# without changing any tables, triggers, indexes or foreign keys we depend on.
+KNOWN_SHAPES = {
+    64: "924d58e40d6dd5e4816b8e893ed5d74f6e95cc014d067f3c3b26c7e6c8a4b5d4",
+    11: "3e94fd7313ecbb02ef7c9875ed7b95018cd5705b538ba77553afbdc95e9c1a0d",
+}
+
+
+def shape(conn, tables):
+    """Structure that reads, inserts, updates or cascaded deletes can touch."""
+    objects = []
+    for table in sorted(tables):
+        definitions = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE tbl_name=? ORDER BY type, name",
+            (table,),
+        )
+        for kind, name, sql in definitions:
+            objects.append((kind, name, (sql or "").replace("\r\n", "\n").strip()))
+    # Include new references into our tables, even if they were added elsewhere.
+    refs = conn.execute(
+        """SELECT m.name, f.* FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f
+           WHERE m.type='table' ORDER BY m.name, f.id, f.seq"""
+    )
+    objects.extend(tuple(r) for r in refs if r[3] in tables)
+    return hashlib.sha256(repr(objects).encode()).hexdigest()
+
+
 def compatible(state, hist):
     parts = []
     for conn, tables, versions in [(state, TABLES[:2], (64,)), (hist, H_TABLES, (10, 11))]:
         v = conn.execute("SELECT max(version) FROM _sqlx_migrations WHERE success=1").fetchone()[0]
         label = "主索引" if conn is state else "聊天历史索引"
-        ensure(v in versions, f"Codex {label}版本 {v} 尚未验证，已暂停聊天同步。")
+        ensure(
+            not conn.execute("SELECT 1 FROM _sqlx_migrations WHERE success<>1 LIMIT 1").fetchone(),
+            f"Codex {label}升级未完成，已暂停聊天同步。",
+        )
+        if v not in versions:
+            latest = versions[-1]
+            watched = (*tables, "thread_spawn_edges", "projects") if conn is state else tables
+            ensure(
+                isinstance(v, int) and v > latest and shape(conn, watched) == KNOWN_SHAPES[latest],
+                f"Codex {label}版本 {v} 的表结构无法确认，已暂停聊天同步。",
+            )
+            v = latest
         parts.append(v)
         for table in tables:
             cols = [(r[1], r[2].upper()) for r in conn.execute(f"PRAGMA table_info({table})")]
@@ -365,7 +404,14 @@ def catalog(home, now, requested=None):
         pm = projects(state, ui)
         query = """SELECT * FROM threads WHERE archived=0 AND archived_at IS NULL
                  AND NOT EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=threads.id)"""
+        archived = []
         if requested is None:
+            archived = [
+                r[0]
+                for r in state.execute(
+                    "SELECT id FROM threads WHERE archived<>0 OR archived_at IS NOT NULL"
+                )
+            ]
             ids = [r[0] for r in state.execute("SELECT id FROM threads")]
             cutoff = now - DAYS * 86400
             records = state.execute(
@@ -379,7 +425,14 @@ def catalog(home, now, requested=None):
         for row in records:
             if eligible(row, cutoff):
                 rows[row["id"]] = dict(describe(home, row, hist, ui, pm, now), schema=schema)
-        return dict(rows=rows, ids=ids, projects=pm, schema=schema, owner=latest_owner(state))
+        return dict(
+            rows=rows,
+            archived=archived,
+            ids=ids,
+            projects=pm,
+            schema=schema,
+            owner=latest_owner(state),
+        )
 
 
 def project_hash(name):
@@ -487,7 +540,7 @@ def export_chat(home, job, z):
             r["id" if t == "threads" else "thread_id"] = dst
     sha = hashlib.sha256()
     n = 0
-    with z.open("history", "w", force_zip64=True) as out:
+    with z.open(cx_transfer.member("history"), "w", force_zip64=True) as out:
         for chunk in log_blocks(f, uid, dst):
             sha.update(chunk)
             if n + len(chunk) > prefix:
@@ -498,7 +551,7 @@ def export_chat(home, job, z):
         validate_fork(job)
         ensure(sha.hexdigest() == job["fork"]["src"], "来源对话内容已变化，请重新扫描")
     z.writestr(
-        "metadata",
+        cx_transfer.member("metadata"),
         json.dumps(
             dict(hash=sha.hexdigest(), size=n, rows=rows), separators=(",", ":"), ensure_ascii=False
         ),

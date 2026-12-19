@@ -375,6 +375,14 @@ class Window(QMainWindow):
         self.probe.finished.connect(self.probe_done)
         self.ping = QProcess(self)
         self.ping.finished.connect(self.route_done)
+        self.pending_route = ""
+        self.probe_retry = False
+        self.probe_timer = QTimer(self)
+        self.ping_timer = QTimer(self)
+        for timer, proc in ((self.probe_timer, self.probe), (self.ping_timer, self.ping)):
+            timer.setSingleShot(True)
+            timer.timeout.connect(proc.kill)
+            proc.errorOccurred.connect(self.probe_error)
         self.pulse = QTimer(self)
         self.pulse.setInterval(30000)
         self.pulse.timeout.connect(self.check_connection)
@@ -390,25 +398,38 @@ class Window(QMainWindow):
             self.check_connection()
 
     def check_connection(self):
-        if self.busy or self.probe.state() != QProcess.NotRunning:
+        if self.busy or any(p.state() != QProcess.NotRunning for p in (self.ping, self.probe)):
             return
+        self.ping_timer.start(7500)
+        self.ping.start("tailscale.exe", network_info.ping_args())
+
+    def route_done(self, *args):
+        self.ping_timer.stop()
+        text = bytes(self.ping.readAllStandardOutput()).decode("utf8", "replace")
+        self.ping.readAllStandardError()
+        if self.busy or not self.pulse.isActive():
+            return
+        self.pending_route = network_info.route(text)
+        self.start_probe()
+
+    def start_probe(self, retry=False):
+        seconds = network_info.ssh_timeout(self.pending_route or self.route, retry)
+        self.probe_retry = retry
+        self.probe_timer.start(1000 * (seconds + 8))
         self.probe.start(
-            "ssh.exe",
-            [
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=yes",
-                "-o",
-                "ConnectTimeout=5",
-                c.CONFIG["peer"],
-                "hostname",
-            ],
+            "ssh.exe", [*network_info.ssh_options(seconds), c.CONFIG["peer"], "hostname"]
         )
-        QTimer.singleShot(9000, self.probe, self.probe.kill)
+
+    def probe_error(self, error):
+        if error == QProcess.FailedToStart:
+            if self.sender() == self.ping:
+                self.route_done()
+            else:
+                self.probe_timer.stop()
+                self.set_online(False)
 
     def probe_done(self, code, *args):
+        self.probe_timer.stop()
         hostname = (
             bytes(self.probe.readAllStandardOutput()).decode("utf8", "replace").strip().lower()
         )
@@ -416,19 +437,14 @@ class Window(QMainWindow):
         if self.busy or not self.pulse.isActive():
             return
         ok = code == 0 and bool(hostname)
+        if not ok and not self.probe_retry and not hostname:
+            self.start_probe(True)
+            return
         if self.plan and ok != self.plan["online"]:
             self.reset()
             self.summary.setText("设备连接已变化，请重新扫描。")
+        self.route = self.pending_route if ok else ""
         self.set_online(ok)
-        if ok and self.ping.state() == QProcess.NotRunning:
-            self.ping.start("tailscale.exe", network_info.ping_args())
-            QTimer.singleShot(7500, self.ping, self.ping.kill)
-
-    def route_done(self, *args):
-        text = bytes(self.ping.readAllStandardOutput()).decode("utf8", "replace")
-        self.ping.readAllStandardError()
-        if self.online and not self.busy:
-            self.set_route(network_info.route(text))
 
     def set_route(self, value):
         self.route = value

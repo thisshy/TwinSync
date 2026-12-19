@@ -1000,6 +1000,9 @@ def lock():
     try:
         partial = path(STATE, "partial")
         if partial.is_dir():
+            from cx_transfer import prune
+
+            prune(partial)
             for part in partial.iterdir():
                 if (
                     re.fullmatch(r"[0-9a-f]{64}\.part", part.name)

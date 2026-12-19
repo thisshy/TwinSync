@@ -32,6 +32,32 @@ def route(text):
     return result
 
 
+def ssh_timeout(route="", retry=False):
+    """Seconds allowed for TCP and SSH handshake. Unknown paths get one slower retry."""
+    match = re.search(r"([\d.]+)\s*(ms|s|µs|us)\b", route or "")
+    if not match:
+        return 32 if retry else 12
+    ms = float(match[1]) * {"s": 1000, "ms": 1, "µs": 0.001, "us": 0.001}[match[2]]
+    floor = 30 if "中继" in route else 6
+    return min(60, max(floor, 6 + int(ms / 40)) + (12 if retry else 0))
+
+
+def ssh_options(seconds):
+    return [
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        f"ConnectTimeout={seconds}",
+        "-o",
+        f"ServerAliveInterval={min(20, max(10, seconds // 2))}",
+        "-o",
+        f"ServerAliveCountMax={5 if seconds >= 20 else 3}",
+    ]
+
+
 def probe():
     try:
         p = subprocess.run(

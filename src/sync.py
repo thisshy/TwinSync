@@ -76,10 +76,13 @@ class Session:
         try:
             self.route = network_info.probe()
             try:
-                self.nodes[c.OTHER] = Remote()
-            except ConnectionError:
+                self.nodes[c.OTHER] = Remote(network_info.ssh_timeout(self.route))
+            except (ConnectionError, TimeoutError):
                 time.sleep(1)
-                self.nodes[c.OTHER] = Remote()
+                self.route = network_info.probe() or self.route
+                seconds = network_info.ssh_timeout(self.route, retry=True)
+                self.note(f"首次连接未成功，正在重试 · 等待握手最多 {seconds} 秒")
+                self.nodes[c.OTHER] = Remote(seconds)
             if not self.route:
                 self.route = network_info.probe()
         except RuntimeError:
