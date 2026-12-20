@@ -1,11 +1,12 @@
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QProcess, QSignalBlocker, QTimer
+from PySide6.QtCore import QByteArray, QSignalBlocker, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QLineEdit, QSizePolicy
 
-import network_info
+import route_ui
+import routes
 from appearance import (
     Picker,
     apply_theme,
@@ -371,18 +372,8 @@ class Window(QMainWindow):
         self.log.clicked.connect(self.logs)
         self.config.clicked.connect(self.settings)
         self.vault.clicked.connect(self.backups)
-        self.probe = QProcess(self)
-        self.probe.finished.connect(self.probe_done)
-        self.ping = QProcess(self)
-        self.ping.finished.connect(self.route_done)
-        self.pending_route = ""
-        self.probe_retry = False
-        self.probe_timer = QTimer(self)
-        self.ping_timer = QTimer(self)
-        for timer, proc in ((self.probe_timer, self.probe), (self.ping_timer, self.ping)):
-            timer.setSingleShot(True)
-            timer.timeout.connect(proc.kill)
-            proc.errorOccurred.connect(self.probe_error)
+        self.probe = None
+        self.return_channel = route_ui.ReturnChannel()
         self.pulse = QTimer(self)
         self.pulse.setInterval(30000)
         self.pulse.timeout.connect(self.check_connection)
@@ -392,59 +383,35 @@ class Window(QMainWindow):
 
     def boot(self):
         self.pulse.start()
-        if self.prefs.get("auto", True):
+        self.check_connection()
+        if "--connect-only" not in sys.argv and self.prefs.get("auto", True):
             self.preview()
-        else:
-            self.check_connection()
 
     def check_connection(self):
-        if self.busy or any(p.state() != QProcess.NotRunning for p in (self.ping, self.probe)):
+        if self.busy or (self.probe and self.probe.isRunning()):
             return
-        self.ping_timer.start(7500)
-        self.ping.start("tailscale.exe", network_info.ping_args())
+        if self.probe:
+            self.probe.deleteLater()
+        self.probe = route_ui.Check(self, routes.selected(self.prefs))
+        self.probe.finished.connect(self.probe_done)
+        self.probe.start()
 
-    def route_done(self, *args):
-        self.ping_timer.stop()
-        text = bytes(self.ping.readAllStandardOutput()).decode("utf8", "replace")
-        self.ping.readAllStandardError()
+    def probe_done(self):
+        job = self.sender()
+        if job is not self.probe or job.stop.is_set():
+            return
+        self.return_channel.update(self.prefs, job.ports)
         if self.busy or not self.pulse.isActive():
             return
-        self.pending_route = network_info.route(text)
-        self.start_probe()
-
-    def start_probe(self, retry=False):
-        seconds = network_info.ssh_timeout(self.pending_route or self.route, retry)
-        self.probe_retry = retry
-        self.probe_timer.start(1000 * (seconds + 8))
-        self.probe.start(
-            "ssh.exe", [*network_info.ssh_options(seconds), c.CONFIG["peer"], "hostname"]
-        )
-
-    def probe_error(self, error):
-        if error == QProcess.FailedToStart:
-            if self.sender() == self.ping:
-                self.route_done()
-            else:
-                self.probe_timer.stop()
-                self.set_online(False)
-
-    def probe_done(self, code, *args):
-        self.probe_timer.stop()
-        hostname = (
-            bytes(self.probe.readAllStandardOutput()).decode("utf8", "replace").strip().lower()
-        )
-        self.probe.readAllStandardError()
-        if self.busy or not self.pulse.isActive():
-            return
-        ok = code == 0 and bool(hostname)
-        if not ok and not self.probe_retry and not hostname:
-            self.start_probe(True)
-            return
+        pick = routes.best(job.results)
+        ok = pick is not None
         if self.plan and ok != self.plan["online"]:
             self.reset()
             self.summary.setText("设备连接已变化，请重新扫描。")
-        self.route = self.pending_route if ok else ""
+        self.route = pick.label if pick else ""
         self.set_online(ok)
+        if not ok:
+            self.badge.setToolTip(" / ".join(r.label for r in job.results) or "请开启 UU 端口映射")
 
     def set_route(self, value):
         self.route = value
@@ -463,9 +430,7 @@ class Window(QMainWindow):
         self.badge.setStyleSheet(
             f"color:#{fg};background:#{bg};padding:7px 13px;border-radius:14px;font-weight:600"
         )
-        self.badge.setToolTip(
-            "通过 SSH 确认设备。Tailscale 链路与往返延迟按最近一次探测显示，空闲时每 30 秒更新。"
-        )
+        self.badge.setToolTip("当前线路按 SSH 登录耗时选择。可在设置中测试或切换。")
 
     def remember(self):
         self.prefs.update(
@@ -534,9 +499,18 @@ class Window(QMainWindow):
     def settings(self):
         dlg = Settings(self)
         if dlg.exec():
+            if self.probe:
+                self.probe.cancel()
+                self.probe = None
+            self.prefs.update(
+                link_mode=dlg.links.mode.currentData(), uu_return=dlg.links.share.isChecked()
+            )
+            if self.prefs["link_mode"] == routes.TS or not self.prefs["uu_return"]:
+                self.return_channel.close()
             self.prefs.update(auto=dlg.auto.isChecked(), dark=dlg.dark.isChecked())
             self.remember()
             apply_theme(self, self.prefs["dark"])
+            self.check_connection()
             self.keys.setChecked(dlg.keys.isChecked())
             self.set_online(self.online)
             self.overview.display(self.plan, self.states if self.plan else {})
@@ -1219,12 +1193,9 @@ class Window(QMainWindow):
             if self.isVisible() and "--test" not in sys.argv:
                 self.remember()
             self.pulse.stop()
-            if self.probe.state() != QProcess.NotRunning:
-                self.probe.kill()
-                self.probe.waitForFinished(1000)
-            if self.ping.state() != QProcess.NotRunning:
-                self.ping.kill()
-                self.ping.waitForFinished(1000)
+            if self.probe:
+                self.probe.cancel()
+            self.return_channel.close()
             event.accept()
 
     def retry_failed(self):
@@ -1372,7 +1343,7 @@ if __name__ == "__main__":
     except (ValueError, OSError) as exc:
         QMessageBox.critical(None, "配置错误", f"{exc}\n请检查 config.json 或移走它后重新启动。")
         sys.exit(1)
-    if "--test" not in sys.argv and "--preview" not in sys.argv:
+    if not {"--connect-only", "--test", "--preview"}.intersection(sys.argv):
         try:
             with c.lock():
                 pass

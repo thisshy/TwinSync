@@ -5,7 +5,7 @@ import threading
 from pathlib import Path
 
 import core as c
-import network_info
+import routes
 from worker import OPS, VERSION, Store
 
 
@@ -38,11 +38,10 @@ def worker_command(folder, frozen):
 
 
 class Remote:
-    def __init__(self, seconds=12):
-        host = c.CONFIG["peer"]
+    def __init__(self, seconds=12, path=routes.TS):
         location = c.CONFIG.get("remote_dir") or c.HOME
         cmd = worker_command(Path(location), getattr(sys, "frozen", False))
-        ssh = ["ssh.exe", *network_info.ssh_options(seconds), host, cmd]
+        ssh = [*routes.ssh_args(path, seconds), cmd]
         self.p = subprocess.Popen(
             ssh,
             stdin=subprocess.PIPE,

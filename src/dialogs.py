@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 
 import core as c
 from appearance import button, icon, label, recolor_buttons, tone
+from route_ui import LinkSettings
 from sync import size
 
 
@@ -150,11 +151,14 @@ class Settings(QDialog):
     def __init__(self, win):
         super().__init__(win)
         self.setWindowTitle("偏好设置")
-        self.resize(440, 295)
+        self.resize(540, 540)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(14)
         layout.addWidget(label("偏好设置", "h"))
+        self.links = LinkSettings(win)
+        layout.addWidget(self.links)
+        self.finished.connect(lambda _: self.links.cancel())
         self.auto = QCheckBox("打开应用时自动扫描差异")
         self.auto.setChecked(win.prefs.get("auto", True))
         self.dark = QCheckBox("深色模式")

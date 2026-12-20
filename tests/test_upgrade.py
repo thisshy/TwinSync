@@ -225,7 +225,7 @@ class ConnectionTests(unittest.TestCase):
             patch.object(c, "lock"),
             patch.object(net, "probe", side_effect=["", "中继  955 ms"]),
             patch.object(sync, "Remote", side_effect=[ConnectionError(), MagicMock()]) as remote,
-            patch.object(sync.time, "sleep"),
+            patch("routes.listeners", return_value=set()),
         ):
             with sync.Session(lambda _: None) as s:
                 self.assertEqual(len(s.nodes), 2)
