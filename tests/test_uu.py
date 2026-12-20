@@ -99,3 +99,42 @@ class MappingTests(unittest.TestCase):
             self.assertEqual(kwargs["env"]["TS_UU_MIN"], "0")
             self.assertNotIn(peer, str(args))
             self.assertNotIn(peer.encode(), kwargs["input"])
+
+
+class UUWindowTests(unittest.TestCase):
+    def test_only_nonactivating_show_and_minimize_are_used(self):
+        import re
+
+        source = (Path(uu.__file__).parent / "uu_automation.ps1").read_text("utf8")
+        modes = re.findall(r"::ShowWindow(?:Async)?\([^,]+,\s*([^)]+)\)", source)
+        self.assertEqual(set(modes), {"4", "7"})
+        self.assertNotIn("-WindowStyle Hidden", source)
+        self.assertNotIn("GetCursorPos", source)
+        self.assertNotIn("SetCursorPos", source)
+
+    def test_main_is_minimized_on_success_or_failure(self):
+        # Run the actual cleanup logic with a fake UI. Never start the client.
+        if sys.platform != "win32":
+            self.skipTest("Windows PowerShell only")
+        script = (Path(uu.__file__).parent / "uu_automation.ps1").read_text("utf8")
+        acquire = script.split("function acquire {", 1)[1].split("    $adding=", 1)[0]
+        branch = acquire[acquire.index("    try {"):]
+        command = """
+$ErrorActionPreference = 'Stop'
+function prepareWindow($h) { "prepare:$h" }
+function minimizeWindow($h) { "minimize:$h" }
+function nodes($e) {}
+function openMenu($root) { if ($fail) {throw 'failed'} else {'opened'} }
+function run { $mainH=45
+""" + branch + """
+}
+foreach ($fail in $false,$true) { try {run} catch { $_.Exception.Message } }
+"""
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, timeout=12, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.decode().split(), [
+            "prepare:45", "opened", "minimize:45", "prepare:45", "minimize:45", "failed",
+        ])

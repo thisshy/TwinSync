@@ -21,8 +21,6 @@ public static class UUWindow {
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
     [DllImport("user32.dll",SetLastError=true)] public static extern IntPtr SendMessageTimeout(IntPtr h,int msg,IntPtr wp,IntPtr lp,int flags,int ms,out IntPtr result);
-    [DllImport("user32.dll")] public static extern bool GetCursorPos([Out] int[] pt);
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, [Out] int[] rect);
     public static int Pid(IntPtr h) { int id; GetWindowThreadProcessId(h,out id); return id; }
     public static IntPtr[] All(int process) {
         var results = new List<IntPtr>();
@@ -70,55 +68,60 @@ function startClient {
         if (!$app) {continue}
         $path=($app.DisplayIcon -replace ',\d+$','').Trim('"')
         if ((Split-Path $path -Leaf) -eq 'GameViewer.exe' -and (Test-Path -LiteralPath $path -PathType Leaf)) {
-            Start-Process -FilePath $path -WindowStyle Hidden
+            Start-Process -FilePath $path -WindowStyle Minimized
             return
         }
     }
     throw "请先启动并登录 UU"
 }
 
-# Qt checks the pointer against the custom tile even on a window message.
-# Only the hidden UU window moves. No global mouse, keyboard or clipboard events.
+# UU's Qt tiles need a non-minimized client area. Keep the window behind
+# other apps without activating it, moving it, or generating global input.
+function prepareWindow([intptr]$h) {
+    if ([UUWindow]::Pid($h) -ne $owner) {throw "窗口已关闭"}
+    if (![UUWindow]::IsWindowVisible($h) -or [UUWindow]::IsIconic($h)) {
+        [void][UUWindow]::ShowWindowAsync($h,4) # SW_SHOWNOACTIVATE
+    }
+    for ($i=0;$i -lt 30;$i++) {
+        if ([UUWindow]::Pid($h) -ne $owner) {throw "窗口已关闭"}
+        if ([UUWindow]::IsWindowVisible($h) -and ![UUWindow]::IsIconic($h)) {
+            # HWND_BOTTOM, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            if (![UUWindow]::SetWindowPos($h,[intptr]1,0,0,0,0,19)) {throw "窗口不可用"}
+            Start-Sleep -Milliseconds 100
+            return
+        }
+        Start-Sleep -Milliseconds 40
+    }
+    throw "UU 窗口未就绪"
+}
+
+function minimizeWindow([intptr]$h) {
+    if ([UUWindow]::Pid($h) -eq $owner) {
+        [void][UUWindow]::ShowWindowAsync($h,7) # SW_SHOWMINNOACTIVE
+    }
+}
+
 function localPress($root,$item) {
     $h=[intptr]$root.Current.NativeWindowHandle
     if ([UUWindow]::Pid($h) -ne $owner -or ![UUWindow]::IsWindowEnabled($h) -or !$item.Current.IsEnabled) {throw "窗口不可用"}
-    if ([UUWindow]::IsWindowVisible($h) -or [UUWindow]::IsIconic($h)) {throw "请稍后重试"}
     $r=$root.Current.BoundingRectangle
     $b=$item.Current.BoundingRectangle
     if ($b.IsEmpty -or $b.Width -lt 4 -or !$r.Contains($b)) {throw "控件位置无效"}
     $old=[UUWindow]::SetThreadDpiAwarenessContext([intptr](-4))
-    $pos=New-Object 'int[]' 4
-    $cur=New-Object 'int[]' 2
-    $moved=$false
     try {
         $size=[UUWindow]::Size($h);$w=$size[2];$height=$size[3]
         if ($w -lt 200 -or $height -lt 120 -or [Math]::Abs($w/$r.Width-$height/$r.Height) -gt .02) {throw "窗口布局已变更"}
         $x=[int](($b.Left-$r.Left+$b.Width/2)*$w/$r.Width)
         $y=[int](($b.Top-$r.Top+$b.Height/2)*$height/$r.Height)
         $point=[intptr](($y -shl 16) -bor $x)
-        if (![UUWindow]::GetWindowRect($h,$pos) -or ![UUWindow]::GetCursorPos($cur)) {throw "窗口不可用"}
-        # Wait for a short idle interval instead of competing with a moving pointer.
-        $next=New-Object 'int[]' 2
-        for ($i=0;$i -lt 32;$i++) {
-            Start-Sleep -Milliseconds 130
-            if (![UUWindow]::GetCursorPos($next)) {throw "桌面不可用"}
-            if ($cur[0] -eq $next[0] -and $cur[1] -eq $next[1]) {break}
-            [array]::Copy($next,$cur,2)
-        }
-        if ($i -eq 32 -or [UUWindow]::IsWindowVisible($h)) {throw "窗口正在使用"}
-        $moved=[UUWindow]::SetWindowPos($h,[intptr]1,($cur[0]-$x),($cur[1]-$y),0,0,17)
-        if (!$moved) {throw "窗口不可用"}
         $out=[intptr]0
         foreach ($m in 512,513,514) {
-            Start-Sleep -Milliseconds 16
-            if ([UUWindow]::Pid($h) -ne $owner) {throw "窗口已关闭"}
+            if ([UUWindow]::Pid($h) -ne $owner -or ![UUWindow]::IsWindowVisible($h) -or [UUWindow]::IsIconic($h)) {throw "窗口状态已变化"}
             $wp=[intptr][int]($m -eq 513)
             if (![UUWindow]::SendMessageTimeout($h,$m,$wp,$point,2,500,[ref]$out).ToInt64()) {throw "控件无响应"}
+            Start-Sleep -Milliseconds 25
         }
     } finally {
-        if ($moved -and [UUWindow]::Pid($h) -eq $owner) {
-            [void][UUWindow]::SetWindowPos($h,[intptr]1,$pos[0],$pos[1],0,0,17)
-        }
         [void][UUWindow]::SetThreadDpiAwarenessContext($old)
     }
 }
@@ -158,7 +161,6 @@ function openMenu($root) {
             if ($controls.Current.AutomationId -notcontains 'MoreToolsWindow') {continue}
             $row=@($controls | Where-Object {$_.Current.AutomationId -eq 'contentWidget.portMappingRow'})
             if ($row.Count -eq 1 -and $row[0].Current.IsEnabled -and $controls.Current.Name -contains '端口映射') {
-                [void][UUWindow]::ShowWindowAsync($h,0)
                 invokeControl $row[0]
                 return
             }
@@ -191,14 +193,12 @@ function addEditor($panel) {
         if (!$add -or $add.Current.ControlType.ProgrammaticName -ne 'ControlType.Group' -or $b.Left -le $r.Right -or $b.Top -ne $r.Top -or $b.Height -ne $r.Height -or $b.Width -gt 3*$b.Height) {throw '未找到添加按钮'}
     }
     $h=[intptr]$panel.Current.NativeWindowHandle
-    if ([UUWindow]::IsIconic($h)) {[void][UUWindow]::ShowWindowAsync($h,4)}
-    [void][UUWindow]::ShowWindowAsync($h,0)
     try {
-        Start-Sleep -Milliseconds 160
+        prepareWindow $h
         localPress $panel $add
         Start-Sleep -Milliseconds 260
     } finally {
-        [void][UUWindow]::ShowWindowAsync($h,7)
+        if ($env:TS_UU_MIN -eq '1') {minimizeWindow $h}
     }
 }
 function fillRule($panel) {
@@ -269,19 +269,12 @@ function release {
 
 function acquire {
     $root=findHome
-    $visible=$false
-    $mini=$false
-    $tray=$false
     if ($root) {
         $mainH=[intptr]$root.Current.NativeWindowHandle
         $owner=$root.Current.ProcessId
         if (tops | Where-Object {$_.Current.AutomationId -eq 'PortMappingMainWindow'}) {return 'existing'}
-        $visible=[UUWindow]::IsWindowVisible($mainH)
-        $mini=[UUWindow]::IsIconic($mainH)
-        if (!$visible -and @(nodes $root).Count -eq 0) {
-            $tray=$true
-            $root=$null
-        }
+        # A tray-only Qt window has no controls until the launcher wakes it.
+        if (![UUWindow]::IsWindowVisible($mainH) -and @(nodes $root).Count -eq 0) {$root=$null}
     }
     if (!$root) {
         startClient
@@ -293,26 +286,16 @@ function acquire {
         if (!$root) {throw "请登录 UU"}
         $mainH=[intptr]$root.Current.NativeWindowHandle
         $owner=$root.Current.ProcessId
-        $mini=$true
-        $visible=!$tray
-        if ($tray) {[void][UUWindow]::ShowWindowAsync($mainH,0)}
-        else {[void][UUWindow]::ShowWindowAsync($mainH,7)}
-        Start-Sleep -Milliseconds 120
     }
-    $initial=@(nodes $root)
-    if ($initial.Current.AutomationId -contains 'ControllerInfoView' -or $initial.Current.AutomationId -contains 'ControlledMessageCard') {return 'controlled'}
     if (![UUWindow]::IsWindowEnabled($mainH)) {throw "UU 正在处理其他操作"}
     $before=@([UUWindow]::All($owner))
     try {
-        if ([UUWindow]::IsIconic($mainH)) {[void][UUWindow]::ShowWindowAsync($mainH,4)}
-        [void][UUWindow]::ShowWindowAsync($mainH,0)
-        Start-Sleep -Milliseconds 180
+        $initial=@(nodes $root)
+        if ($initial.Current.AutomationId -contains 'ControllerInfoView' -or $initial.Current.AutomationId -contains 'ControlledMessageCard') {return 'controlled'}
+        prepareWindow $mainH
         openMenu $root
     } finally {
-        if ($visible -and [UUWindow]::Pid($mainH) -eq $owner) {
-            $restore=if ($mini) {7} else {4}
-            [void][UUWindow]::ShowWindowAsync($mainH,$restore)
-        }
+        minimizeWindow $mainH
     }
     $adding=$false
     for ($i=0;$i -lt 90;$i++) {
@@ -333,7 +316,7 @@ function acquire {
             }
             if ($state -ne 'exclusive') {return 'shared'}
             if (![UUWindow]::SetProp($h,$tag,[intptr]1)) {return 'shared'}
-            if ($env:TS_UU_MIN -eq '1') {[void][UUWindow]::ShowWindowAsync($h,7)}
+            if ($env:TS_UU_MIN -eq '1') {minimizeWindow $h}
             return 'opened'
         }
     }
