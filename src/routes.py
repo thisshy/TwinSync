@@ -17,6 +17,8 @@ PORTS = {UU: 22222, BACK: 22223}
 LABELS = {TS: "Tailscale", UU: "UU", BACK: "UU 反向"}
 MODES = {"auto": "自动择优", UU: "仅 UU", TS: "仅 Tailscale"}
 SHARE_DEFAULT = False
+UU_AUTO_DEFAULT = False
+UU_PEER_DEFAULT = ""
 
 
 def preferences():

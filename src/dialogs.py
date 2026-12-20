@@ -151,7 +151,7 @@ class Settings(QDialog):
     def __init__(self, win):
         super().__init__(win)
         self.setWindowTitle("偏好设置")
-        self.resize(540, 540)
+        self.resize(560, 620)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(14)

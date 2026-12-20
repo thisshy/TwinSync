@@ -4,11 +4,27 @@ import subprocess
 import threading
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLineEdit, QVBoxLayout, QWidget
 
 import core as c
 import routes
+import uu_mapping
 from appearance import Picker, button, label
+
+
+class MappingStart(QThread):
+    def __init__(self, win):
+        super().__init__(win)
+        self.mapping = uu_mapping.Mapping(win.prefs)
+        self.stop = threading.Event()
+
+    def run(self):
+        self.mapping.open(self.stop)
+
+    def close(self):
+        self.stop.set()
+        self.wait()
+        self.mapping.close()
 
 
 class Check(QThread):
@@ -103,17 +119,37 @@ class LinkSettings(QWidget):
         self.share = QCheckBox("允许对端通过 UU 连回本机")
         self.share.setChecked(bool(win.prefs.get("uu_return", routes.SHARE_DEFAULT)))
         layout.addWidget(self.share)
+        self.auto_uu = QCheckBox("启动时自动开启 UU 映射，退出时自动关闭")
+        self.auto_uu.setChecked(bool(win.prefs.get("uu_auto", routes.UU_AUTO_DEFAULT)))
+        layout.addWidget(self.auto_uu)
+        options = QHBoxLayout()
+        options.addWidget(label("UU 对端名称", "small"))
+        self.peer = QLineEdit(uu_mapping.peer_name(win.prefs))
+        self.peer.setPlaceholderText("填写 UU 中的设备名")
+        self.peer.setMaxLength(100)
+        options.addWidget(self.peer, 1)
+        self.mini = QCheckBox("自动最小化映射窗口")
+        self.mini.setChecked(bool(win.prefs.get("uu_minimize", True)))
+        options.addWidget(self.mini)
+        layout.addLayout(options)
+        self.auto_uu.toggled.connect(self.changed)
         info = label(
-            "UU 映射需保持开启（本机 22222 → 对端 22）。双向连接还需保持本机 TwinSync 运行，并允许 SSH 在对端回环地址监听 22223。",
+            "下次启动生效。空列表会新建 TwinSync 规则。已有映射或含其他规则的窗口将保留。",
             "small",
         )
         info.setWordWrap(True)
         layout.addWidget(info)
+        if getattr(win, "uu_job", None) and win.uu_job.mapping.status:
+            layout.addWidget(label(win.uu_job.mapping.status, "small"))
         self.mode.currentIndexChanged.connect(self.changed)
         self.changed()
 
     def changed(self):
-        self.share.setEnabled(self.mode.currentData() != routes.TS)
+        allowed = self.mode.currentData() != routes.TS
+        self.share.setEnabled(allowed)
+        self.auto_uu.setEnabled(allowed)
+        self.mini.setEnabled(allowed and self.auto_uu.isChecked())
+        self.peer.setEnabled(allowed and self.auto_uu.isChecked())
 
     def test(self):
         if self.job and self.job.isRunning():

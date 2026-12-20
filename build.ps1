@@ -21,7 +21,7 @@ $dist = Join-Path $PSScriptRoot 'dist'
 $icon = Join-Path $PSScriptRoot 'src\app.ico'
 $flags = @('-m','PyInstaller','--noconfirm','--clean','--workpath',$work,'--specpath',$work,'--distpath',$dist)
 Invoke-BuildPython @flags --name TwinSyncWorker --console --onefile src\worker.py
-Invoke-BuildPython @flags --name TwinSyncUI --windowed --onedir --icon $icon src\main.py
+Invoke-BuildPython @flags --name TwinSyncUI --windowed --onedir --add-data "$PSScriptRoot\src\uu_automation.ps1;." --icon $icon src\main.py
 $release = Join-Path $dist ('TwinSync-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $release | Out-Null
 Copy-Item -LiteralPath "$dist\TwinSyncUI" -Destination "$release\app" -Recurse

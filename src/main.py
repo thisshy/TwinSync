@@ -373,6 +373,7 @@ class Window(QMainWindow):
         self.config.clicked.connect(self.settings)
         self.vault.clicked.connect(self.backups)
         self.probe = None
+        self.uu_job = None
         self.return_channel = route_ui.ReturnChannel()
         self.pulse = QTimer(self)
         self.pulse.setInterval(30000)
@@ -382,9 +383,27 @@ class Window(QMainWindow):
         self.reset()
 
     def boot(self):
+        self.uu_job = route_ui.MappingStart(self)
+        if self.uu_job.mapping.auto:
+            self.status.setText("正在准备 UU 端口映射…")
+            self.uu_job.finished.connect(self.finish_boot)
+            self.uu_job.start()
+        else:
+            self.finish_boot()
+
+    def finish_boot(self):
+        if self.uu_job.stop.is_set():
+            return
+        if self.uu_job.mapping.status and not self.busy:
+            self.status.setText(self.uu_job.mapping.status)
         self.pulse.start()
         self.check_connection()
-        if "--connect-only" not in sys.argv and self.prefs.get("auto", True):
+        if (
+            "--connect-only" not in sys.argv
+            and self.prefs.get("auto", True)
+            and not self.busy
+            and not self.plan
+        ):
             self.preview()
 
     def check_connection(self):
@@ -503,7 +522,11 @@ class Window(QMainWindow):
                 self.probe.cancel()
                 self.probe = None
             self.prefs.update(
-                link_mode=dlg.links.mode.currentData(), uu_return=dlg.links.share.isChecked()
+                link_mode=dlg.links.mode.currentData(),
+                uu_return=dlg.links.share.isChecked(),
+                uu_auto=dlg.links.auto_uu.isChecked(),
+                uu_peer=dlg.links.peer.text().strip(),
+                uu_minimize=dlg.links.mini.isChecked(),
             )
             if self.prefs["link_mode"] == routes.TS or not self.prefs["uu_return"]:
                 self.return_channel.close()
@@ -1196,6 +1219,9 @@ class Window(QMainWindow):
             if self.probe:
                 self.probe.cancel()
             self.return_channel.close()
+            if self.uu_job:
+                self.hide()
+                self.uu_job.close()
             event.accept()
 
     def retry_failed(self):
