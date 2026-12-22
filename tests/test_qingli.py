@@ -39,6 +39,7 @@ class FakeNode:
         self.db.folder.mkdir(parents=True)
         (self.db.folder / "schema.json").write_text(json.dumps(qs.FORMAT))
         (root / "cycle-options.json").write_text('{"Enabled":true}')
+        self.calendar_preview = lambda: {"issue": "未启用日历"}
         self.qingli_preview = self.db.preview
         self.qingli_merge = Mock(wraps=self.db.merge)
         self.qingli_export = Mock(wraps=self.db.export)
@@ -202,7 +203,7 @@ class CalendarTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.sync()
         self.assertEqual(self.l.read(), [a])
-        self.assertFalse(list(self.l.state.glob("cycle-ts-*")))
+        self.assertFalse(list(self.l.state.glob("qingli-ts-*")))
 
     def test_lock_contention(self):
         self.d.save(change())

@@ -148,28 +148,43 @@ def _exclusive(path):
 
 
 class Store:
+    filename = "cycle-data.json"
+    marker = "schema.json"
+    schema = FORMAT
+    build_index = staticmethod(index)
+
+    @classmethod
+    def local(cls):
+        return cls(Path(os.environ["LOCALAPPDATA"]) / "QingLi")
+
     def __init__(self, root):
         self.root = root
         self.folder = root / "Sync"
-        self.file = self.folder / "cycle-data.json"
+        self.file = self.folder / self.filename
 
-    def _load(self):
-        schema = self.folder / "schema.json"
+    def check_enabled(self):
         options = self.root / "cycle-options.json"
-        for path in (self.root, self.folder, schema, options, self.file):
-            _safe(path)
-        require(schema.is_file(), NOT_READY)
-        marker = _read(schema)
-        require(
-            isinstance(marker, dict) and type(marker.get("version")) is int and marker == FORMAT,
-            "晴历数据版本不兼容，请检查两端版本",
-        )
+        _safe(options)
         prefs = _read(options) if options.is_file() else {}
         require(
             isinstance(prefs, dict) and prefs.get("Enabled") is True, "请先在晴历中启用周期记录"
         )
+
+    def _load(self):
+        schema = self.folder / self.marker
+        for path in (self.root, self.folder, schema, self.file):
+            _safe(path)
+        require(schema.is_file(), NOT_READY)
+        marker = _read(schema)
+        require(
+            isinstance(marker, dict)
+            and type(marker.get("version")) is int
+            and marker == self.schema,
+            "晴历数据版本不兼容，请检查两端版本",
+        )
+        self.check_enabled()
         rows = _read(self.file) if self.file.exists() else []
-        return rows, index(rows)
+        return rows, self.build_index(rows)
 
     def preview(self):
         try:
@@ -192,13 +207,13 @@ class Store:
         with _exclusive(self.root / "cycle-write.lock"):
             rows = self.export(stamp)
             merged = rows + additions
-            hashes = index(merged)
+            hashes = self.build_index(merged)
             require(stamp_for(hashes) == expected, CHANGED)
             payload = _encode(merged)
             tmp = None
             try:
                 with tempfile.NamedTemporaryFile(
-                    dir=self.root, prefix="cycle-ts-", delete=False
+                    dir=self.root, prefix="qingli-ts-", delete=False
                 ) as out:
                     tmp = Path(out.name)
                     out.write(payload)
@@ -211,17 +226,13 @@ class Store:
         return expected
 
 
-def _local():
-    return Store(Path(os.environ["LOCALAPPDATA"]) / "QingLi")
-
-
 def qingli_preview():
-    return _local().preview()
+    return Store.local().preview()
 
 
 def qingli_export(stamp):
-    return _local().export(stamp)
+    return Store.local().export(stamp)
 
 
 def qingli_merge(stamp, additions, expected):
-    return _local().merge(stamp, additions, expected)
+    return Store.local().merge(stamp, additions, expected)

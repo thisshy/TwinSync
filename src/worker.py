@@ -6,12 +6,17 @@ import retention as retain
 from core import Stream
 from cx_launch import reopen_codex
 from cx_store import Store
+from qingli_calendar import calendar_details, calendar_export, calendar_merge, calendar_preview
 from qingli_store import qingli_export, qingli_merge, qingli_preview
 
-VERSION = "3.3.0"
+VERSION = "3.4.0"
 OPS = {
     fn.__name__: fn
     for fn in (
+        calendar_details,
+        calendar_preview,
+        calendar_export,
+        calendar_merge,
         qingli_preview,
         qingli_export,
         qingli_merge,

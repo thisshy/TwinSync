@@ -1,12 +1,89 @@
-"""Manual-only QingLi dialog. Keep personal dates out of the UI and journal."""
+"""Manual-only QingLi dialog. Fetch details only for user-requested conflict review."""
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QProgressBar, QVBoxLayout
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QProgressBar,
+    QRadioButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
 
 import qingli_sync as calendar
 from appearance import button, label, mark, panel, recolor_buttons
 from cx_dialog import Work
+from qingli_calendar import ANNIVERSARY
 from sync import LABEL
+
+
+class ReviewDialog(QDialog):
+    """Let the owner choose each divergent agenda item; no default choice."""
+
+    def __init__(self, parent, details):
+        super().__init__(parent)
+        self.setWindowTitle("晴历  ·  核对冲突")
+        self.resize(680, min(630, 182 + 192 * len(details["desktop"])))
+        self.groups = {}
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 16, 18, 16)
+        v.addWidget(label("两端都修改了同一项，请选择要保留的版本。", "strong"))
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        rows = QVBoxLayout(body)
+        rows.setContentsMargins(0, 6, 8, 6)
+        for i, uid in enumerate(details["desktop"], 1):
+            item, stack = panel("card", 12, 6)
+            rows.addWidget(item)
+            stack.addWidget(
+                label(f"{i}   " + ("恋爱纪念日" if uid == ANNIVERSARY else "日程与待办"), "strong")
+            )
+            versions = QHBoxLayout()
+            stack.addLayout(versions)
+            group = QButtonGroup(self)
+            self.groups[uid] = group
+            for idx, side in enumerate(calendar.SIDES):
+                col = QVBoxLayout()
+                versions.addLayout(col, 1)
+                pick = QRadioButton("保留" + LABEL[side] + "版本")
+                group.addButton(pick, idx)
+                col.addWidget(pick)
+                description = label(details[side][uid], "sub")
+                description.setWordWrap(True)
+                description.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                col.addWidget(description)
+                col.addStretch()
+            group.idToggled.connect(self.update_button)
+        rows.addStretch()
+        area.setWidget(body)
+        v.addWidget(area, 1)
+        actions = QHBoxLayout()
+        actions.addWidget(label("返回后点击「同步晴历」才会写入。", "small"))
+        actions.addStretch()
+        cancel = button("取消")
+        cancel.clicked.connect(self.reject)
+        actions.addWidget(cancel)
+        self.accept_btn = button("确认选择", "check", "primary")
+        self.accept_btn.setEnabled(False)
+        self.accept_btn.clicked.connect(self.accept)
+        actions.addWidget(self.accept_btn)
+        v.addLayout(actions)
+        recolor_buttons(self)
+
+    def update_button(self):
+        self.accept_btn.setEnabled(all(group.checkedId() >= 0 for group in self.groups.values()))
+
+    def choices(self):
+        return {
+            uid: calendar.SIDES[group.checkedId()]
+            for uid, group in self.groups.items()
+            if group.checkedId() >= 0
+        }
 
 
 class QingLiDialog(QDialog):
@@ -14,7 +91,7 @@ class QingLiDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("TwinSync  ·  晴历同步")
         self.setMinimumWidth(510)
-        self.resize(560, 318)
+        self.resize(568, 387)
         self.work = self.plan = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
@@ -25,7 +102,7 @@ class QingLiDialog(QDialog):
         heading = QVBoxLayout()
         heading.setSpacing(2)
         heading.addWidget(label("晴历同步", "h"))
-        heading.addWidget(label("仅手动合并周期记录和预测历史", "small"))
+        heading.addWidget(label("手动合并两端的日程、纪念日和周期记录", "small"))
         head.addLayout(heading, 1)
         self.route = label("检查连接中", "small")
         head.addWidget(self.route)
@@ -42,11 +119,20 @@ class QingLiDialog(QDialog):
             body.addLayout(line)
             status = label("正在检查…", "sub")
             status.setWordWrap(True)
-            status.setMinimumHeight(status.fontMetrics().lineSpacing() * 2 + 3)
             body.addWidget(status)
             self.cards[side] = status
             devices.addWidget(card, 1)
         layout.addLayout(devices)
+        categories, row = panel("stripe", 12, 10, False)
+        self.counters = {}
+        for key, name in calendar.LABELS.items():
+            col = QVBoxLayout()
+            col.setSpacing(4)
+            col.addWidget(label(name, "small"), 0, Qt.AlignHCenter)
+            self.counters[key] = label("—", "strong")
+            col.addWidget(self.counters[key], 0, Qt.AlignHCenter)
+            row.addLayout(col, 1)
+        layout.addWidget(categories)
         self.bar = QProgressBar()
         self.bar.setRange(0, 0)
         self.bar.setFixedHeight(3)
@@ -55,7 +141,7 @@ class QingLiDialog(QDialog):
         self.status = label("", "strong")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        note = label("包含修改和删除。日程、照片、天气及个人设置只留在本机。", "small")
+        note = label("天气、城市、生日、照片和个人设置只留在本机。", "small")
         note.setWordWrap(True)
         layout.addWidget(note)
         layout.addStretch()
@@ -80,16 +166,25 @@ class QingLiDialog(QDialog):
     def preview(self):
         if not self.work:
             self.plan = None
+            self.choices = {}
+            self.go.setText("同步晴历")
             for status in self.cards.values():
                 status.setText("正在检查…")
+            for counter in self.counters.values():
+                counter.setText("—")
             self.run(calendar.preview)
 
     def apply(self):
         plan = self.plan
-        if not self.work and plan and any(plan["pending"].values()):
-            self.run(lambda session, _: calendar.apply(session, plan))
+        if self.work or not plan or not any(plan["pending"].values()):
+            return
+        if set(self.choices) != set(plan["conflicts"]):
+            self.run(lambda session, _: calendar.details(session, plan), compare=True)
+        else:
+            self.run(lambda session, _: calendar.apply(session, plan, self.choices))
 
-    def run(self, action):
+    def run(self, action, compare=False):
+        self.comparing = compare
         self.go.setEnabled(False)
         self.check.setEnabled(False)
         self.dismiss.setEnabled(False)
@@ -108,38 +203,71 @@ class QingLiDialog(QDialog):
         self.bar.hide()
         self.check.setEnabled(True)
         self.dismiss.setEnabled(True)
-        self.plan, error = result
-        if error or not self.plan:
+        data, error = result
+        if error or not data:
+            self.plan = None
             self.route.clear()
             for card in self.cards.values():
                 card.setText("待重新检查")
+            for counter in self.counters.values():
+                counter.setText("—")
             self.status.setText(error or "未能检查晴历，请重试")
             return
+        if self.comparing:
+            dialog = ReviewDialog(self, data)
+            if dialog.exec():
+                self.choices = dialog.choices()
+            dialog.deleteLater()
+        else:
+            self.plan = data
+            self.choices = {}
         plan = self.plan
         self.route.setText(plan["route"] or "仅本机")
         for side, card in self.cards.items():
-            view = plan["views"][side]
             count = plan["pending"].get(side)
-            if "issue" in view:
-                card.setText(view["issue"])
-            elif count is None:
-                card.setText("已就绪")
+            if count is None:
+                card.setText("暂不可用")
             elif count:
                 card.setText(f"待接收 {count} 项更新")
             else:
                 card.setText("无需接收更新")
+        for kind, counter in self.counters.items():
+            count = plan["counts"].get(kind, 0)
+            if ("cycle" if kind == "cycle" else "calendar") in plan["issues"]:
+                counter.setText("已跳过")
+            else:
+                counter.setText(f"{count} 项更新" if count else "已一致")
+        pending = any(plan["pending"].values())
+        self.go.setText("同步晴历")
         if not plan["pending"]:
-            text = "两台电脑都就绪后，请重新检查。"
+            text = ""
         elif "completed" in plan:
-            text = f"已合并 {plan['completed']} 项更新，两端一致。"
+            text = f"已合并 {plan['completed']} 项更新。"
             if plan.get("conflict"):
-                text += "有不同版本，请在晴历中核对。"
-        elif any(plan["pending"].values()):
-            text = "两端各自的修改都会保留，冲突可在晴历中核对。"
-            self.go.setEnabled(True)
+                text += "周期记录有不同版本，请在晴历中核对。"
+        elif plan["conflicts"] and not self.choices:
+            text = f"有 {len(plan['conflicts'])} 处冲突，请先选择要保留的版本。"
+            self.go.setText("核对冲突")
+        elif self.choices:
+            text = "已选好保留版本，点击「同步晴历」确认写入。"
+        elif pending:
+            text = "点击「同步晴历」合并两端的新增、修改和删除。"
         else:
-            text = "两端记录已一致。"
-        self.status.setText(text)
+            text = "可同步的记录已一致。" if plan["issues"] else "两端记录已一致。"
+        warnings = []
+        for group, errors in plan["issues"].items():
+            kind = "周期" if group == "cycle" else "日程和纪念日"
+            for side, reason in errors.items():
+                message = (
+                    LABEL[side]
+                    + " · "
+                    + (kind + " · " if not reason.startswith("未连接") else "")
+                    + reason
+                )
+                if message not in warnings:
+                    warnings.append(message)
+        self.status.setText("\n".join(([text] if text else []) + warnings))
+        self.go.setEnabled(pending)
 
     def reject(self):
         if not self.work:
