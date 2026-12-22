@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 import core as c
 import file_changes as fc
 from appearance import icon, tone
+from folder_roots import display as display_path
 from sync import LABEL, size
 
 DATA = Qt.UserRole
@@ -82,10 +83,10 @@ def file_icon(ext, kind, dark):
 
 
 def path_lines(key, old):
-    folder, _, name = key.rpartition("/")
+    folder, _, name = display_path(key).rpartition("/")
     if not old:
         return name, folder
-    parent, _, previous = old.rpartition("/")
+    parent, _, previous = display_path(old).rpartition("/")
     if parent == folder:
         return previous + "  →  " + name, folder
     title = name if name == previous else previous + "  →  " + name
@@ -374,7 +375,7 @@ class FileList(QTableWidget):
                 )
                 item.setText(
                     ("   ▸    " if folded else "   ▾    ")
-                    + name
+                    + display_path(name)
                     + f"      {len(matched)} 项   ·   {size(amount)}    ·    已选 {count}"
                 )
         self.changed.emit()
@@ -415,6 +416,8 @@ class FileList(QTableWidget):
     def local_file(self, i):
         key, side, *_ = self.item(i, 0).data(DATA)
         old = self.item(i, 1).data(GROUP)
+        if key.startswith("外部 | ") and "/" not in key:
+            return c.path(c.ROOT, key)
         return c.file_target(old if old and side != c.SIDE else key, False)
 
     def locate(self, i, j=0):

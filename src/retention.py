@@ -7,6 +7,7 @@ import stat
 from contextlib import closing
 
 import core as c
+from folder_roots import root_key
 
 D, L = "desktop", "laptop"
 SIDES = (D, L)
@@ -124,7 +125,10 @@ def protect(nodes, plan, scans, rules):
         locations = [
             key
             for key, (kind, i) in found.items()
-            if kind == r["kind"] and i and i == r.get("identity")
+            if kind == r["kind"]
+            and i
+            and i == r.get("identity")
+            and root_key(key) == root_key(r["key"])
         ]
         if len(locations) != 1:
             locations = [
@@ -159,6 +163,7 @@ def check_plan(nodes, plan):
 
 
 def checked_path(key, folder):
+    require(root_key(key) != key, "不能删除自定义目录根，请在选择同步目录中移除关联")
     require(key and key.split("/")[0] not in c.REPOS, "整目录操作仅适用于普通目录")
     p = c.path(c.ROOT, key)
     require(

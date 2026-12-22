@@ -105,7 +105,17 @@ class Session:
             mode=mode,
             selected=selection,
         )
-        folders = set().union(*(node.folders() for node in nodes.values()))
+        from folder_roots import reconcile, root_key
+
+        by_side = [set(node.folders()) for node in nodes.values()]
+        if (
+            mode != "git"
+            and len(by_side) == 2
+            and any(root_key(k) for k in by_side[0] ^ by_side[1])
+        ):
+            reconcile(nodes)
+            by_side = [set(node.folders()) for node in nodes.values()]
+        folders = set().union(*by_side)
         plan["folders"] = sorted(folders)
         if selection:
             folders = {

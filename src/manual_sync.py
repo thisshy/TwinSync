@@ -11,6 +11,7 @@ import handoff
 import journal
 import retention as retain
 from cx_chats import ensure
+from folder_roots import display as display_path
 from sync import LABEL
 
 D, L = "desktop", "laptop"
@@ -70,7 +71,10 @@ def file_rows(p, include_equal=False):
         meta = {s: files[s][key] for s in PEER if key in files[s]}
         same = key in p["equal"]
         rows[key] = dict(
-            title=key, meta=meta, copies={} if same else {s: None for s in meta}, same=same
+            title=display_path(key),
+            meta=meta,
+            copies={} if same else {s: None for s in meta},
+            same=same,
         )
     return rows
 
@@ -87,12 +91,16 @@ def folder_rows(p):
     )
     dirs = set().union(*p["device_dirs"].values())
     counts = Counter(k.casefold() for k in dirs)
+    from folder_roots import root_key
+
     for k in sorted(dirs, key=str.casefold):
+        if root_key(k) == k:
+            continue
         if k.split("/")[0] in c.REPOS or counts[k.casefold()] > 1 or k.casefold() in collisions:
             continue
         if any(retain.within(k, old) or retain.within(old, k) for old in excluded):
             continue
-        rows[k] = dict(title=k, meta={}, copies={})
+        rows[k] = dict(title=display_path(k), meta={}, copies={})
     for side, folders in p["device_dirs"].items():
         for k in folders:
             if k in rows:

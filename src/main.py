@@ -52,12 +52,13 @@ from PySide6.QtWidgets import (
 
 import core as c
 import file_changes as fc
+import folder_roots as roots
 from single_window import acquire
 from sync import LABEL, Session, copy_name, latest_source, size
 from sync_confirmation import confirm_sync
 from worker import VERSION
 
-WINDOW_TITLE = f"TwinSync {VERSION}  ·  桌面同步"
+WINDOW_TITLE = f"TwinSync {VERSION}  ·  双机同步"
 ACTIONS = {
     "skip": "暂时跳过",
     "latest": "以修改时间最新的为准",
@@ -472,7 +473,7 @@ class Window(QMainWindow):
             self.status.setText("偏好设置未保存 · " + str(e))
 
     def scope_title(self):
-        names = ["桌面散放文件" if k == "." else k for k in self.selection]
+        names = ["桌面散放文件" if k == "." else roots.display(k) for k in self.selection]
         title = (
             names[0] if len(names) == 1 else f"已选 {len(names)} 个目录" if names else "全部目录"
         )
@@ -597,12 +598,18 @@ class Window(QMainWindow):
             QMessageBox.warning(self, "无法读取本机备份", str(e))
 
     def choose(self):
-        dlg = Scopes(self)
-        if dlg.exec():
-            self.selection = sorted(dlg.chosen)
-            self.scope_title()
-            self.reset()
-            self.remember()
+        self.pulse.stop()
+        try:
+            dlg = Scopes(self)
+            if dlg.exec():
+                self.selection = sorted(dlg.chosen)
+                self.folders = dlg.folders
+                self.scope_title()
+                self.reset()
+                self.remember()
+            dlg.deleteLater()
+        finally:
+            self.pulse.start()
 
     def logs(self):
         dlg = HistoryDialog(self)

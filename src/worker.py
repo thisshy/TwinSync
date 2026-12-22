@@ -6,13 +6,19 @@ import retention as retain
 from core import Stream
 from cx_launch import reopen_codex
 from cx_store import Store
+from folder_roots import external_check, external_config, external_save, scope_info
 from qingli_calendar import calendar_details, calendar_export, calendar_merge, calendar_preview
 from qingli_store import qingli_export, qingli_merge, qingli_preview
 
-VERSION = "3.4.0"
+VERSION = "3.5.0"
 OPS = {
     fn.__name__: fn
     for fn in (
+        external_config,
+        external_check,
+        external_save,
+        scope_info,
+        c.subfolders,
         calendar_details,
         calendar_preview,
         calendar_export,

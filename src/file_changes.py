@@ -153,6 +153,42 @@ def match_edits(plan, nodes, moves, removals, review):
 
 
 def classify(plan, nodes=None):
+    """Keep independent folder pairs out of each other's rename inference."""
+    from folder_roots import root_key
+
+    files = plan["files"]
+    identities = {root_key(key) for side in PEER for key in files[side]}
+    if not identities - {""} and not any(root_key(k) for k in plan["base"]):
+        return _classify(plan, nodes)
+    groups = {
+        name: dict(
+            files={side: {} for side in PEER},
+            base={},
+            ops=[],
+            conf=[],
+            deleted=[],
+            selected=plan.get("selected", ()),
+        )
+        for name in identities
+    }
+    for side, values in files.items():
+        for key, info in values.items():
+            groups[root_key(key)]["files"][side][key] = info
+    for key, value in plan["base"].items():
+        name = root_key(key)
+        if name in groups:
+            groups[name]["base"][key] = value
+    for field in ("ops", "conf", "deleted"):
+        for item in plan[field]:
+            key = item[0] if field == "ops" else item
+            groups[root_key(key)][field].append(item)
+    for sub in groups.values():
+        _classify(sub, nodes)
+    for field in ("ops", "conf", "deleted", "moves", "removals"):
+        plan[field] = [item for name in sorted(groups) for item in groups[name][field]]
+
+
+def _classify(plan, nodes=None):
     """A move needs one disappeared path and one new path on the same side."""
     files = plan["files"]
     base = plan["base"]

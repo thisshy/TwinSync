@@ -11,6 +11,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+import folder_roots as roots
 from git_proxy import apply_github_proxy
 from settings import read_config
 
@@ -112,6 +113,10 @@ def path(root, rel, links=False):
         i in ("", ".", "..") or i[-1] in " . " or ":" in i or "\\" in i for i in parts
     ):
         raise ValueError("无效路径 " + rel)
+    if root == ROOT and roots.root_key(parts[0]):
+        root = roots.resolve(parts[0])
+        parts = parts[1:]
+        return roots.child(root, parts)
     p = root
     for idx, part in enumerate(parts, 1):
         p = p / part
@@ -439,13 +444,16 @@ def file_scan(folders, watching=None):
             ):
                 continue
             try:
+                if roots.root_key(key) and roots.protected(Path(item.path)):
+                    blocked.append(key)
+                    continue
                 st = item.stat(follow_symlinks=False)
                 if st.st_file_attributes & stat.FILE_ATTRIBUTE_SYSTEM:
                     blocked.append(key)
                     continue
                 p = Path(item.path)
                 if st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                    target = approved_link(p, key)
+                    target = None if roots.root_key(key) else approved_link(p, key)
                     if target is None:
                         blocked.append(key)
                         continue
@@ -492,7 +500,9 @@ def file_scan(folders, watching=None):
                 errors.append(str(e))
 
     try:
-        walk(ROOT)
+        if any(not roots.root_key(k) for k in selected):
+            walk(ROOT)
+        roots.scan_roots(selected, walk, dirs, errors, blocked)
         if changed_ids and not errors:
             db.executemany("INSERT OR REPLACE INTO file_ids VALUES (?,?)", changed_ids)
         db.commit()
@@ -538,6 +548,10 @@ def subfolders(key):
 
 
 def folders():
+    return desktop_folders() + list(roots.external_config()["items"])
+
+
+def desktop_folders():
     return ["."] + [
         p.name
         for p in ROOT.iterdir()
@@ -1015,6 +1029,8 @@ def lock():
 
 
 def file_target(key, output):
+    if key and roots.root_key(key) == key:
+        raise ValueError("不能将自定义目录根当作文件操作")
     if key is None:
         return STATE / ("receive.bundle" if output else "send.bundle")
     if any(skip(n) or SECRET.match(n) for n in key.split("/")) or any(
@@ -1030,6 +1046,8 @@ def file_target(key, output):
     ):
         raise ValueError("路径被排除")
     target = path(ROOT, key, links=True)
+    if roots.root_key(key):
+        return target
     if target == HOME or HOME in target.parents:
         raise ValueError("不能同步程序目录")
     parts = key.split("/")
@@ -1041,6 +1059,9 @@ def file_target(key, output):
 
 
 def mkdir(key):
+    if roots.root_key(key):
+        roots.make_directory(key)
+        return
     p = path(ROOT, key, links=True)
     if (
         p == HOME
