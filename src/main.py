@@ -193,12 +193,15 @@ class Window(QMainWindow):
         self.log = button("历史", "history", "plain")
         self.vault = button("旧备份", "backup", "plain")
         self.config = button("设置", "settings", "plain")
+        self.qingli = button("晴历", "calendar", "plain")
+        self.qingli.setToolTip("单独检查晴历数据，点击同步晴历后才会合并")
+        self.qingli.clicked.connect(self.open_qingli)
         self.codex = button("Codex", "branch", "link")
         self.codex.setToolTip("同步最近两周的 Codex 主对话、规则、记忆与自定义技能")
         self.vault.setVisible(c.has_legacy_backups("backups"))
         self.vault.setToolTip("仅供恢复旧版留下的文件。新同步直接覆盖。")
         self.codex.clicked.connect(self.open_codex)
-        for b in (self.codex, self.log, self.vault, self.config):
+        for b in (self.qingli, self.codex, self.log, self.vault, self.config):
             h.addWidget(b)
         tools, bar = panel("toolbar", 10, 9, False)
         v.addWidget(tools)
@@ -540,6 +543,19 @@ class Window(QMainWindow):
             if self.plan:
                 self.files.rebuild()
 
+    def open_qingli(self):
+        if self.busy:
+            return
+        from qingli_ui import QingLiDialog
+
+        self.pulse.stop()
+        try:
+            dialog = QingLiDialog(self)
+            dialog.exec()
+            dialog.deleteLater()
+        finally:
+            self.pulse.start()
+
     def open_manual(self):
         if self.busy:
             return
@@ -613,6 +629,7 @@ class Window(QMainWindow):
             self.scope,
             self.config,
             self.vault,
+            self.qingli,
             self.codex,
             self.switch,
             self.manual_btn,
@@ -689,6 +706,7 @@ class Window(QMainWindow):
             self.scope,
             self.config,
             self.vault,
+            self.qingli,
             self.codex,
             self.switch,
             self.manual_btn,

@@ -6,11 +6,15 @@ import retention as retain
 from core import Stream
 from cx_launch import reopen_codex
 from cx_store import Store
+from qingli_store import qingli_export, qingli_merge, qingli_preview
 
-VERSION = "3.2.1"
+VERSION = "3.3.0"
 OPS = {
     fn.__name__: fn
     for fn in (
+        qingli_preview,
+        qingli_export,
+        qingli_merge,
         c.folders,
         c.file_scan,
         c.move_candidates,
