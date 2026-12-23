@@ -10,7 +10,7 @@ from folder_roots import external_check, external_config, external_save, scope_i
 from qingli_calendar import calendar_details, calendar_export, calendar_merge, calendar_preview
 from qingli_store import qingli_export, qingli_merge, qingli_preview
 
-VERSION = "3.5.0"
+VERSION = "3.5.1"
 OPS = {
     fn.__name__: fn
     for fn in (

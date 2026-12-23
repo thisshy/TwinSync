@@ -135,3 +135,63 @@ class Routing(unittest.TestCase):
             run.return_value.stdout = b"hostname host.test\nhostkeyalias stable-name\nport 22\n"
             self.assertEqual(r.pin("other"), "stable-name")
         r.pin.cache_clear()
+
+
+class SSHDiagnostics(unittest.TestCase):
+    def test_windows_inherited_write_permission(self):
+        error = (
+            b"Bad permissions. Try removing permissions for user: PC\\TestGroup on file .ssh/config.\n"
+            b"Bad owner or permissions on C:/Users/local/.ssh/config"
+        )
+        r.pin.cache_clear()
+        with patch.object(
+            r.subprocess, "run", return_value=MagicMock(returncode=255, stderr=error)
+        ):
+            with self.assertRaisesRegex(ValueError, "配置权限异常"):
+                r.pin("example")
+        self.assertEqual(r.ssh_problem(error), r.CONFIG_PERMISSIONS)
+        self.assertNotIn("TestGroup", r.ssh_problem(error))
+        self.assertIn(".ssh/config", r.guidance([r.Result(r.UU, error=r.CONFIG_PERMISSIONS)]))
+
+    def test_config_error_does_not_poison_next_test(self):
+        r.pin.cache_clear()
+        with patch.object(
+            r.subprocess,
+            "run",
+            side_effect=[
+                MagicMock(returncode=255, stderr=b"Bad configuration option: bad"),
+                MagicMock(returncode=0, stdout=b"hostname host.example\nport 22\n"),
+            ],
+        ):
+            with self.assertRaisesRegex(ValueError, "格式错误"):
+                r.pin("demo")
+            self.assertEqual(r.pin("demo"), "host.example")
+        r.pin.cache_clear()
+
+    def test_network_and_authentication_errors_are_distinct(self):
+        examples = [
+            (b"ssh: connect to host example port 22: Connection timed out", "连接超时"),
+            (b"Connection refused", "SSH 端口拒绝连接"),
+            (b"Permission denied (publickey)", r.AUTH_FAILED),
+            (b"WARNING: UNPROTECTED PRIVATE KEY FILE!\nPermission denied", r.PRIVATE_KEY),
+            (b"Host key verification failed.", r.HOST_UNTRUSTED),
+            (
+                b"REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.",
+                r.KEY_MISMATCH,
+            ),
+            (b"Could not resolve hostname example", "主机名解析失败"),
+        ]
+        for raw, expected in examples:
+            self.assertEqual(r.ssh_problem(raw), expected)
+
+    def test_config_failure_does_not_trigger_slow_network_retry(self):
+        results = [r.Result(path, error=r.CONFIG_PERMISSIONS) for path in [r.TS, r.UU]]
+        with (
+            patch.object(r, "preferences", return_value={}),
+            patch.object(r, "listeners", return_value={r.UU}),
+            patch.object(r, "race", return_value=results) as race,
+        ):
+            with self.assertRaisesRegex(ConnectionError, "配置权限异常"):
+                r.connect(MagicMock(), lambda _: None)
+            race.assert_called_once()
+        self.assertTrue(r.retryable([r.Result(r.TS, error="连接超时")]))

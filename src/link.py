@@ -55,7 +55,8 @@ class Remote:
             for s in self.p.stderr:
                 self.error.append(s.decode("utf-8", "replace")[:400])
 
-        threading.Thread(target=collect, daemon=True).start()
+        self.reader = threading.Thread(target=collect, daemon=True)
+        self.reader.start()
         deadline = threading.Timer(seconds + 20, self.p.kill)
         deadline.daemon = True
         deadline.start()
@@ -89,7 +90,10 @@ class Remote:
         self.p.stdin.flush()
         line = self.p.stdout.readline()
         if not line:
-            raise ConnectionError("连接中断 " + "".join(self.error)[-400:])
+            self.reader.join(timeout=0.2)
+            raise ConnectionError(
+                routes.ssh_problem("".join(self.error), "连接中断，请检查 SSH 线路和对端 TwinSync")
+            )
         val, size = json.loads(line)
         if isinstance(val, dict) and "error" in val and len(val) == 1:
             raise RuntimeError(val["error"])

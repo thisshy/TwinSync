@@ -6,7 +6,7 @@
 
 在台式机和笔记本之间，一次核对桌面文件、Git 仓库和最近 14 天的 Codex 对话。
 
-[**下载 3.5.0 源码**](https://github.com/thisshy/TwinSync/archive/refs/heads/main.zip)  ·  [快速开始](#快速开始)  ·  [切换设备](#切换设备)  ·  [同步与恢复指南](docs/guide.md)
+[**下载 3.5.1 源码**](https://github.com/thisshy/TwinSync/archive/refs/heads/main.zip)  ·  [快速开始](#快速开始)  ·  [切换设备](#切换设备)  ·  [同步与恢复指南](docs/guide.md)
 
 </div>
 

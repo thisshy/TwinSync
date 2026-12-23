@@ -44,7 +44,12 @@ class Check(QThread):
         if self.full and not self.ports:
             self.sample.emit(routes.Result(routes.UU, error="未开启映射"))
         self.results = routes.race(paths, full=self.full, stop=self.stop, callback=self.sample.emit)
-        if not self.full and not self.stop.is_set() and paths and not routes.best(self.results):
+        if (
+            not self.full
+            and not self.stop.is_set()
+            and routes.retryable(self.results)
+            and not routes.best(self.results)
+        ):
             self.results = routes.race(paths, retry=True, stop=self.stop)
 
     def cancel(self):
@@ -176,7 +181,7 @@ class LinkSettings(QWidget):
             self.sample(pick)
             self.tip.setText("本次最快 · " + pick.label + "  （含 SSH 登录和主机名核对）")
         else:
-            self.tip.setText("两条线路均未通过 SSH 验证，请检查设备和端口映射。")
+            self.tip.setText(routes.guidance(self.job.results))
 
     def cancel(self):
         if self.job and self.job.isRunning():
