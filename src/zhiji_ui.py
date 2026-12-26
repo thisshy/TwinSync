@@ -7,7 +7,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QPlainTextEdit,
-    QProgressBar,
     QRadioButton,
     QScrollArea,
     QVBoxLayout,
@@ -15,8 +14,9 @@ from PySide6.QtWidgets import (
 )
 
 import zhiji_sync as zj
-from appearance import button, label, mark, panel, recolor_buttons, tone
+from appearance import button, label, mark, panel, recolor_buttons
 from cx_dialog import Work
+from motion import FlowBar, dissolve
 from sync import LABEL
 
 SIDES = ("desktop", "laptop")
@@ -28,12 +28,6 @@ class ReviewDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("知己  ·  核对冲突")
         self.resize(720, min(580, 145 + 225 * len(conflicts)))
-        self.setStyleSheet(
-            "QRadioButton::indicator {width:12px;height:12px;border-radius:7px;"
-            f"border:1px solid #{tone(4)[0]}}}"
-            f"QRadioButton::indicator:checked {{background:#{tone(0)[0]}}}"
-            f"QRadioButton:checked {{color:#{tone(0)[0]};font-weight:600}}"
-        )
         self.groups = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
@@ -95,20 +89,20 @@ class ZhijiDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("TwinSync  ·  知己同步")
         self.setMinimumWidth(510)
-        self.resize(568, 387)
+        self.resize(588, 400)
         self.work = self.plan = None
         self.choices = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(14)
         head = QHBoxLayout()
-        head.addWidget(mark("chat", 0, 40, 22))
+        head.addWidget(mark("chat", 2, 40, 22))
         heading = QVBoxLayout()
         heading.setSpacing(2)
         heading.addWidget(label("知己同步", "h"))
         heading.addWidget(label("手动合并两端记录，无需退出知己", "small"))
         head.addLayout(heading, 1)
-        self.route = label("", "small")
+        self.route = label("检查连接中", "route")
         head.addWidget(self.route)
         layout.addLayout(head)
 
@@ -126,8 +120,8 @@ class ZhijiDialog(QDialog):
             body.addWidget(status)
             self.cards[side] = status
             devices.addWidget(card, 1)
-        layout.addLayout(devices)
-        categories, row = panel("stripe", 12, 10, False)
+        layout.addLayout(devices, 1)
+        categories, row = panel("panel", 12, 10, False)
         self.counters = {}
         for name in CATEGORIES:
             col = QVBoxLayout()
@@ -137,9 +131,9 @@ class ZhijiDialog(QDialog):
             col.addWidget(self.counters[name], 0, Qt.AlignHCenter)
             row.addLayout(col, 1)
         layout.addWidget(categories)
-        self.bar = QProgressBar()
+        self.bar = FlowBar()
         self.bar.setRange(0, 0)
-        self.bar.setFixedHeight(3)
+        self.bar.setFixedHeight(4)
         self.bar.setTextVisible(False)
         layout.addWidget(self.bar)
         self.status = label("", "strong")
@@ -148,7 +142,6 @@ class ZhijiDialog(QDialog):
         note = label("自动扫描、一键同步和切换设备都不会同步知己。", "small")
         note.setWordWrap(True)
         layout.addWidget(note)
-        layout.addStretch()
         actions = QHBoxLayout()
         self.check = button("重新检查", "scan")
         self.check.clicked.connect(self.preview)
@@ -262,6 +255,8 @@ class ZhijiDialog(QDialog):
         else:
             text = "两端记录已一致。"
         self.status.setText(text)
+        if "completed" in plan and not conflicts and not any(pending.values()):
+            dissolve(self.route)
 
     def reject(self):
         if not self.work:

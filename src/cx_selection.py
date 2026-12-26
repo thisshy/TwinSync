@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from appearance import Picker, button, label, tone
+from appearance import EmptyState, Picker, button, tone
 from sync import LABEL, size
 
 
@@ -107,10 +107,7 @@ class Selection(QWidget):
         tree.itemChanged.connect(self._update_counts)
         tree.itemExpanded.connect(self.fold_label)
         tree.itemCollapsed.connect(self.fold_label)
-        self.empty = label("没有符合筛选条件的条目", "sub")
-        self.empty.setAlignment(Qt.AlignCenter)
-        QVBoxLayout(tree.viewport()).addWidget(self.empty)
-        self.empty.hide()
+        self.empty = EmptyState(tree, "扫描后可核对 Codex 内容", "terminal")
 
     def _toggle_group(self, item, column):
         if item.childCount():
@@ -118,6 +115,7 @@ class Selection(QWidget):
 
     def clear(self):
         self.set_plan({"rows": []})
+        self.empty.setText("扫描后可核对 Codex 内容")
 
     def set_plan(self, plan):
         with (
@@ -243,7 +241,8 @@ class Selection(QWidget):
                 group.setHidden(not matches)
                 picked = sum(item.checkState(0) == Qt.Checked for item in matches)
                 group.setText(0, f"{name}    ·    {len(matches)} 项    ·    已选 {picked}")
-        self.empty.setVisible(bool(self.rows) and not matched)
+        self.empty.setText("没有符合筛选条件的条目" if self.rows else "当前范围没有可列出的项目")
+        self.empty.setVisible(not matched)
         self.changed.emit()
 
     def choose(self, on):

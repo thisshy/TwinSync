@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 import core as c
-from appearance import button, label, recolor_buttons
+from appearance import EmptyState, button, label, panel, recolor_buttons, section
 from folder_ui import Scopes as Scopes
 from route_ui import LinkSettings
 from sync import size
@@ -24,32 +24,46 @@ class Settings(QDialog):
     def __init__(self, win):
         super().__init__(win)
         self.setWindowTitle("偏好设置")
-        self.resize(560, 620)
+        self.resize(590, 575)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
-        layout.setSpacing(14)
-        layout.addWidget(label("偏好设置", "h"))
+        layout.setSpacing(12)
+        layout.addLayout(section("偏好设置", "settings"))
+        network, area = panel(pad=16, gap=10)
+        layout.addWidget(network)
         self.links = LinkSettings(win)
-        layout.addWidget(self.links)
+        area.addWidget(self.links)
         self.finished.connect(lambda _: self.links.cancel())
+        choices, form = panel(pad=16, gap=11)
+        layout.addWidget(choices)
+        form.addWidget(label("启动与外观", "strong"))
         self.auto = QCheckBox("打开应用时自动扫描差异")
         self.auto.setChecked(win.prefs.get("auto", True))
         self.dark = QCheckBox("深色模式")
         self.dark.setChecked(win.prefs.get("dark", False))
+        self.reduce = QCheckBox("减少动效")
+        self.reduce.setChecked(win.prefs.get("reduce_motion", False))
+        self.reduce.setToolTip("关闭回弹、转场、粒子和持续动画，保留进度与状态提示")
+        form.addWidget(self.auto)
+        visual = QHBoxLayout()
+        form.addLayout(visual)
+        visual.addWidget(self.dark)
+        visual.addWidget(self.reduce)
+        visual.addStretch()
         self.keys = QCheckBox("本次允许提交私有 GitHub 仓库的密钥")
         self.keys.setChecked(win.keys.isChecked())
-        for b in (self.auto, self.dark, self.keys):
-            layout.addWidget(b)
+        form.addWidget(self.keys)
         tip = label(
             "密钥选项仅对本次运行有效。勾选后 .env、.key 和 .pem 文件可能写入 Git 历史，提交前会列出文件名。",
             "small",
         )
         tip.setWordWrap(True)
-        layout.addWidget(tip)
+        form.addWidget(tip)
         if c.CONFIG.get("allow_private_keys") is not True:
             self.keys.setChecked(False)
             self.keys.hide()
             tip.hide()
+        layout.addStretch()
         h = QHBoxLayout()
         layout.addLayout(h)
         h.addStretch()
@@ -57,6 +71,7 @@ class Settings(QDialog):
             b = button(name, "", style)
             b.clicked.connect(fn)
             h.addWidget(b)
+        recolor_buttons(self)
 
 
 class Backups(QDialog):
@@ -67,7 +82,7 @@ class Backups(QDialog):
         v = QVBoxLayout(self)
         v.setContentsMargins(20, 20, 20, 20)
         v.setSpacing(12)
-        v.addWidget(label("旧版文件备份   ·   保留 15 天", "h"))
+        v.addLayout(section("旧版文件备份   ·   保留 15 天", "backup", 2))
         v.addWidget(
             label(
                 "仅列出旧版留下的备份，到期自动删除。恢复将直接覆盖本机同名文件。",
@@ -85,6 +100,7 @@ class Backups(QDialog):
         tree.setColumnWidth(1, 100)
         tree.setSelectionMode(QAbstractItemView.SingleSelection)
         v.addWidget(tree)
+        self.empty = EmptyState(tree, "暂无匹配的旧版文件备份", "backup")
         self.restore = button("恢复选中版本", "history", "primary")
         self.restore.setEnabled(False)
         self.restore.clicked.connect(self.recover)
@@ -119,6 +135,7 @@ class Backups(QDialog):
             it = self.tree.topLevelItem(i)
             it.setHidden(text.casefold() not in it.text(2).casefold())
             count += not it.isHidden()
+        self.empty.setVisible(not count)
         self.count.setText(f"共 {count} 份备份" if count else "没有匹配的本机备份")
         self.check()
 

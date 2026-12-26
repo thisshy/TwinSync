@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 import core as c
 import folder_roots as roots
-from appearance import button, icon, label, recolor_buttons, tone
+from appearance import button, icon, label, panel, recolor_buttons, section, tone
 
 
 class AddFolder(QDialog):
@@ -33,7 +33,7 @@ class AddFolder(QDialog):
         main = QVBoxLayout(self)
         main.setContentsMargins(20, 18, 20, 18)
         main.setSpacing(14)
-        main.addWidget(label("添加桌面以外的文件夹", "h"))
+        main.addLayout(section("添加桌面以外的文件夹", "folder", 1))
         hint = label("选择本机文件夹。另一端默认使用相同路径，也可单独修改。", "sub")
         hint.setWordWrap(True)
         main.addWidget(hint)
@@ -55,7 +55,9 @@ class AddFolder(QDialog):
         form.addRow(roots.LABEL[c.SIDE] + "（本机）", row)
         form.addRow(roots.LABEL[c.OTHER], self.paths[c.OTHER])
         form.addRow("显示名称", self.title)
-        main.addLayout(form)
+        box, fields = panel(pad=16)
+        fields.addLayout(form)
+        main.addWidget(box)
         note = label("只添加同步范围。对端目录不存在时，在确认文件同步后才会创建。", "small")
         note.setWordWrap(True)
         main.addWidget(note)
@@ -142,9 +144,7 @@ class Scopes(QDialog):
         v = QVBoxLayout(self)
         v.setContentsMargins(20, 18, 20, 16)
         v.setSpacing(10)
-        title = QHBoxLayout()
-        title.addWidget(label("选择同步目录", "h"))
-        title.addStretch()
+        title = section("选择同步目录", "folder", 1)
         self.reload = button("刷新目录", "scan")
         self.reload.clicked.connect(self.fetch)
         title.addWidget(self.reload)

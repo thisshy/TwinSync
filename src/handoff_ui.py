@@ -105,6 +105,8 @@ class DesktopReview(QWidget):
         font = row.font(0)
         font.setBold(True)
         row.setFont(0, font)
+        row.setFirstColumnSpanned(True)
+        row.setBackground(0, QColor("#" + tone(4)[1]))
         row.setExpanded(expand)
         return row
 
@@ -121,7 +123,7 @@ class DesktopReview(QWidget):
         proposed = set(p.get("removals", ()))
         for text, keys, color in [
             ("冲突", p["conf"], "#" + tone(3)[0]),
-            ("单边删除", p["deleted"], "#d44848"),
+            ("单边删除", p["deleted"], "#" + tone(5)[0]),
         ]:
             if not keys:
                 continue

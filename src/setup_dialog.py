@@ -1,5 +1,4 @@
 from PySide6.QtWidgets import (
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -10,20 +9,33 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from appearance import Picker, apply_theme, label, panel, read_prefs, section
 from settings import save_config
+from visuals import Bridge
 
 
 def configure(file, current):
     dlg = QDialog()
     dlg.setWindowTitle("TwinSync · 配置两台电脑")
-    dlg.resize(540, 410)
+    dlg.resize(590, 610)
+    dlg.prefs = read_prefs()
+    apply_theme(dlg, dlg.prefs.get("dark", False))
     layout = QVBoxLayout(dlg)
-    note = QLabel("两台电脑各设置一次，分别选择不同的角色。请先确认能通过 SSH 免交互连接对方。")
+    layout.setContentsMargins(22, 18, 22, 18)
+    layout.setSpacing(11)
+    layout.addLayout(section("配置两台电脑", "sync"))
+    surface, box = panel(pad=16, gap=10)
+    layout.addWidget(surface)
+    diagram = Bridge()
+    diagram.setMaximumHeight(80)
+    box.addWidget(diagram)
+    note = label("两台电脑各设置一次，分别选择不同角色。请先确认 SSH 可以免交互登录。", "sub")
     note.setWordWrap(True)
-    layout.addWidget(note)
+    box.addWidget(note)
     form = QFormLayout()
-    layout.addLayout(form)
-    side = QComboBox()
+    form.setSpacing(10)
+    box.addLayout(form)
+    side = Picker()
     side.addItem("台式机", "desktop")
     side.addItem("笔记本", "laptop")
     side.setCurrentIndex(1 if current.get("side") == "laptop" else 0)
@@ -34,7 +46,7 @@ def configure(file, current):
     form.addRow("本机角色", side)
     form.addRow("连接到", peer)
     form.addRow("对端 TwinSync 目录", folder)
-    layout.addWidget(QLabel("Git 仓库（选填） · 两边填写相同的目录和仓库地址"))
+    layout.addWidget(label("Git 仓库（选填） · 两边填写相同的目录和仓库地址", "strong"))
     repos = QPlainTextEdit()
     repos.setPlaceholderText("每行一个，例如\nnotes = github.com/owner/notes")
     repos.setPlainText("\n".join(f"{k} = {v}" for k, v in current.get("repos", {}).items()))
@@ -44,6 +56,7 @@ def configure(file, current):
     layout.addWidget(note)
     buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
     buttons.button(QDialogButtonBox.Save).setText("保存")
+    buttons.button(QDialogButtonBox.Save).setObjectName("primary")
     buttons.button(QDialogButtonBox.Cancel).setText("取消")
     layout.addWidget(buttons)
 

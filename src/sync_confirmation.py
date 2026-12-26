@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from appearance import set_details
+from appearance import set_details, tone
 
 
 class DeleteReview(QDialog):
@@ -41,7 +41,7 @@ class DeleteReview(QDialog):
             text(message)
         text(
             f"永久删除 {len(deletes)} 个文件  ·  不进回收站，无法撤销",
-            "color:#bd252c;background:#fff0f0;border-radius:7px;padding:9px;font-weight:700",
+            f"color:#{tone(5)[0]};background:#{tone(5)[1]};border-radius:9px;padding:10px;font-weight:700",
         )
         self.paths = QPlainTextEdit("\n".join(deletes))
         self.paths.setReadOnly(True)
@@ -73,6 +73,7 @@ class DeleteReview(QDialog):
         actions.addWidget(cancel)
         confirm = QPushButton(f"确认同步并永久删除 {len(deletes)} 项")
         confirm.setAutoDefault(False)
+        confirm.setCursor(Qt.PointingHandCursor)
         confirm.setStyleSheet(
             "QPushButton{background:#bd252c;color:white;border-radius:6px;"
             "padding:8px 15px;font-weight:600}QPushButton:hover{background:#a41822}"

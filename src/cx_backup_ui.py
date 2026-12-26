@@ -9,7 +9,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QMessageBox,
-    QProgressBar,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -17,8 +16,9 @@ from PySide6.QtWidgets import (
 
 import core as c
 import cx_backup as backups
-from appearance import button, label, mark, panel, recolor_buttons, set_details
+from appearance import EmptyState, button, label, mark, panel, recolor_buttons, set_details
 from cx_store import Store
+from motion import FlowBar
 from sync import size
 
 
@@ -66,6 +66,7 @@ class CodexBackups(QDialog):
         hint.setWordWrap(True)
         row.addWidget(hint, 1)
         t = self.table = QTableWidget(0, 4)
+        self.empty = EmptyState(t, "本机没有旧版 Codex 备份", "backup")
         t.setHorizontalHeaderLabels(["备份时间", "来源", "可恢复内容", "大小"])
         t.setSelectionBehavior(QAbstractItemView.SelectRows)
         t.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -81,7 +82,7 @@ class CodexBackups(QDialog):
         t.setColumnWidth(3, 108)
         t.itemSelectionChanged.connect(self.enable)
         v.addWidget(t, 1)
-        self.progress = QProgressBar()
+        self.progress = FlowBar()
         self.progress.setFixedHeight(4)
         self.progress.setTextVisible(False)
         self.progress.setRange(0, 0)
@@ -156,6 +157,7 @@ class CodexBackups(QDialog):
         t = self.table
         t.setRowCount(0)
         t.setRowCount(len(self.entries))
+        self.empty.setVisible(not self.entries)
         for i, (kind, name, n, tag, contents, ok) in enumerate(self.entries):
             stamp = time.strftime(
                 "%Y-%m-%d %H:%M:%S", time.localtime(c.backup_created_ns(name) / 1e9)

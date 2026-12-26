@@ -11,15 +11,15 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLineEdit,
-    QProgressBar,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
 )
 
 import manual_sync as manual
-from appearance import Picker, button, label, mark, panel, recolor_buttons, tone
+from appearance import EmptyState, Picker, button, label, mark, panel, recolor_buttons, tone
 from cx_dialog import Work
+from motion import FlowBar, dissolve
 from sync import LABEL, size
 from sync_confirmation import confirm_sync
 
@@ -45,6 +45,7 @@ class SkippedChats(QDialog):
         layout.addLayout(head)
         self.tree = QTreeWidget()
         self.tree.setRootIsDecorated(False)
+        self.empty = EmptyState(self.tree, "没有匹配的聊天", "chat")
         self.tree.setHeaderLabels(["聊天", "项目", "跳过原因"])
         self.tree.setColumnWidth(0, 265)
         self.tree.setColumnWidth(1, 154)
@@ -75,6 +76,7 @@ class SkippedChats(QDialog):
             visible = any(query in item.text(col).casefold() for col in range(3))
             item.setHidden(not visible)
             shown += visible
+        self.empty.setVisible(not shown)
         self.tip.setText(
             f"找到 {shown} 条聊天" if query else "这些聊天不会参与本次操作。处理原因后可重新扫描。"
         )
@@ -145,6 +147,7 @@ class ManualDialog(QDialog):
         bar.addWidget(clear)
         tree = self.tree = QTreeWidget()
         tree.setHeaderLabels(["名称", "台式机", "笔记本", "操作"])
+        self.empty = EmptyState(tree, "没有匹配的项目", "folder")
         tree.setUniformRowHeights(True)
         tree.setStyleSheet("QTreeWidget::item { height: 40px; }")
         tree.itemCollapsed.connect(lambda _: self.count())
@@ -159,7 +162,7 @@ class ManualDialog(QDialog):
         tree.itemChanged.connect(self.ticked)
         tree.itemClicked.connect(self.edit_action)
         layout.addWidget(tree, 1)
-        self.bar = QProgressBar()
+        self.bar = FlowBar()
         self.bar.setTextVisible(False)
         self.bar.setFixedHeight(6)
         layout.addWidget(self.bar)
@@ -246,6 +249,7 @@ class ManualDialog(QDialog):
         self.configure(kind)
         include = self.same.isChecked() and kind in ("files", "chats")
         self.info.setStyleSheet("")
+        self.empty.hide()
         self.info.setText("正在读取两端差异…")
         self.run(lambda session, _: manual.scan(session, kind, self.scope, include_equal=include))
 
@@ -289,6 +293,7 @@ class ManualDialog(QDialog):
         self.show_plan(data)
         if self.applying:
             self.note.setText("已执行并复查")
+            dissolve(self.go)
 
     def show_plan(self, data):
         self.snapshot = None
@@ -297,6 +302,8 @@ class ManualDialog(QDialog):
         self.search.clear()
         self.groups = {}
         self.snapshot = data
+        self.empty.setText("当前范围没有可列出的项目")
+        self.empty.setVisible(not data["rows"])
         self.skipped_btn.setVisible(bool(data.get("skip_details")))
         self.skipped_btn.setText(f"查看跳过（{len(data.get('skip_details', []))}）")
         self.configure(data["kind"])
@@ -391,7 +398,9 @@ class ManualDialog(QDialog):
         item.setText(3, "  " + title + ("    ▾" if code != manual.RESTORE else ""))
         task = self.snapshot["rows"][item.data(0, Qt.UserRole)]
         danger = checked and manual.targets(task, code)
-        item.setForeground(3, QColor("#c43737" if danger else "#" + tone(0 if code else 4)[0]))
+        item.setForeground(
+            3, QColor("#" + tone(5)[0] if danger else "#" + tone(0 if code else 4)[0])
+        )
 
     def edit_action(self, item, col):
         key = item.data(0, Qt.UserRole)
@@ -420,7 +429,7 @@ class ManualDialog(QDialog):
         else:
             code = "drop_" + next(iter(row["meta"]))
         pick.addItem(manual.caption(code), code)
-        pick.setItemData(pick.count() - 1, QColor("#c43737"), Qt.ForegroundRole)
+        pick.setItemData(pick.count() - 1, QColor("#" + tone(5)[0]), Qt.ForegroundRole)
         pick.setCurrentIndex(pick.findData(code_before))
         with QSignalBlocker(self.tree):
             item.setText(3, "")
@@ -467,6 +476,8 @@ class ManualDialog(QDialog):
                 item, _ = self.items[k]
                 item.setHidden(term not in item.text(0).casefold())
             group.setHidden(all(self.items[k][0].isHidden() for k in keys))
+        self.empty.setText("没有匹配的项目" if term else "当前范围没有可列出的项目")
+        self.empty.setVisible(not any(not group.isHidden() for group, _ in self.groups.values()))
         self.count()
 
     def batch(self, side):
@@ -526,7 +537,9 @@ class ManualDialog(QDialog):
                         pick.setItemText(pick.currentIndex(), desc)
             if bool(pick.property("danger")) != danger:
                 pick.setProperty("danger", danger)
-                pick.setStyleSheet("QComboBox {color:#c43737;font-weight:600;}" if danger else "")
+                pick.setStyleSheet(
+                    f"QComboBox {{color:#{tone(5)[0]};font-weight:600;}}" if danger else ""
+                )
         n = len(selected)
         counts = [
             f"{manual.caption(a)} {list(selected.values()).count(a)} 项"
@@ -554,7 +567,7 @@ class ManualDialog(QDialog):
                 else ("逐项选择要执行的操作。" if self.items else "当前范围没有可处理的差异。")
             )
         )
-        self.info.setStyleSheet("color:#c43737" if deletes else "")
+        self.info.setStyleSheet(f"color:#{tone(5)[0]}" if deletes else "")
         self.go.setText(
             ("恢复双向同步" if self.snapshot["kind"] == "rules" else "执行所选操作") + f"（{n}）"
         )

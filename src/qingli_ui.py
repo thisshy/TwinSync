@@ -6,7 +6,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
-    QProgressBar,
     QRadioButton,
     QScrollArea,
     QVBoxLayout,
@@ -16,6 +15,7 @@ from PySide6.QtWidgets import (
 import qingli_sync as calendar
 from appearance import button, label, mark, panel, recolor_buttons
 from cx_dialog import Work
+from motion import FlowBar, dissolve
 from qingli_calendar import ANNIVERSARY
 from sync import LABEL
 
@@ -91,20 +91,20 @@ class QingLiDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("TwinSync  ·  晴历同步")
         self.setMinimumWidth(510)
-        self.resize(568, 387)
+        self.resize(588, 400)
         self.work = self.plan = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(14)
 
         head = QHBoxLayout()
-        head.addWidget(mark("calendar", 0, 40, 22))
+        head.addWidget(mark("calendar", 1, 40, 22))
         heading = QVBoxLayout()
         heading.setSpacing(2)
         heading.addWidget(label("晴历同步", "h"))
         heading.addWidget(label("手动合并两端的日程、纪念日和周期记录", "small"))
         head.addLayout(heading, 1)
-        self.route = label("检查连接中", "small")
+        self.route = label("检查连接中", "route")
         head.addWidget(self.route)
         layout.addLayout(head)
 
@@ -122,8 +122,8 @@ class QingLiDialog(QDialog):
             body.addWidget(status)
             self.cards[side] = status
             devices.addWidget(card, 1)
-        layout.addLayout(devices)
-        categories, row = panel("stripe", 12, 10, False)
+        layout.addLayout(devices, 1)
+        categories, row = panel("panel", 12, 10, False)
         self.counters = {}
         for key, name in calendar.LABELS.items():
             col = QVBoxLayout()
@@ -133,9 +133,9 @@ class QingLiDialog(QDialog):
             col.addWidget(self.counters[key], 0, Qt.AlignHCenter)
             row.addLayout(col, 1)
         layout.addWidget(categories)
-        self.bar = QProgressBar()
+        self.bar = FlowBar()
         self.bar.setRange(0, 0)
-        self.bar.setFixedHeight(3)
+        self.bar.setFixedHeight(4)
         self.bar.setTextVisible(False)
         layout.addWidget(self.bar)
         self.status = label("", "strong")
@@ -144,7 +144,6 @@ class QingLiDialog(QDialog):
         note = label("天气、城市、生日、照片和个人设置只留在本机。", "small")
         note.setWordWrap(True)
         layout.addWidget(note)
-        layout.addStretch()
         actions = QHBoxLayout()
         self.check = button("重新检查", "scan")
         self.check.clicked.connect(self.preview)
@@ -268,6 +267,8 @@ class QingLiDialog(QDialog):
                     warnings.append(message)
         self.status.setText("\n".join(([text] if text else []) + warnings))
         self.go.setEnabled(pending)
+        if "completed" in plan and not warnings and not pending and not plan.get("conflict"):
+            dissolve(self.route)
 
     def reject(self):
         if not self.work:

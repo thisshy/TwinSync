@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 import core as c
 import journal
-from appearance import button, label, mark, recolor_buttons, tone
+from appearance import EmptyState, button, label, mark, recolor_buttons, tone
 
 PAGE = 250
 
@@ -57,6 +57,7 @@ class HistoryDialog(QDialog):
             )
         )
         tree = self.tree = QTreeWidget()
+        self.empty = EmptyState(tree, "还没有同步记录", "history")
         tree.setHeaderLabels(["开始时间 / 操作", "结果", "同步类型 / 方向", "统计 / 明细"])
         tree.setUniformRowHeights(True)
         tree.setExpandsOnDoubleClick(False)
@@ -86,6 +87,7 @@ class HistoryDialog(QDialog):
     def refresh(self):
         self.delay.stop()
         self.tree.clear()
+        self.empty.hide()
         self.query = self.search.text().strip()
         try:
             rows = journal.runs(self.query)
@@ -111,6 +113,8 @@ class HistoryDialog(QDialog):
             )
             self.tree.topLevelItem(0).setExpanded(True)
         else:
+            self.empty.setText("没有匹配的记录" if self.query else "还没有同步记录")
+            self.empty.show()
             self.count.setText(
                 "没有匹配的记录" if self.query else "暂无按次记录，可在旧版日志中查看过往操作。"
             )

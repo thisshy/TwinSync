@@ -115,7 +115,9 @@ class LinkSettings(QWidget):
         row = QHBoxLayout()
         self.scores = {}
         for path in (routes.UU, routes.TS):
-            score = label(routes.LABELS[path] + " · 未测试", "strong")
+            score = label(routes.LABELS[path] + " · 未测试", "route")
+            score.setMinimumHeight(26)
+            score.setMaximumHeight(70)
             score.setTextFormat(Qt.PlainText)
             score.setWordWrap(True)
             row.addWidget(score, 1)

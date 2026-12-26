@@ -249,6 +249,15 @@ class FileList(QTableWidget):
             if item and (data := item.data(DATA)):
                 yield i, data
 
+    def recolor(self):
+        with QSignalBlocker(self):
+            for i, data in self.entries():
+                self.item(i, 0).setForeground(
+                    QColor("#" + tone(0 if data[1] == "desktop" else 1)[0])
+                )
+            for i, _ in self.groups.values():
+                self.item(i, 0).setBackground(QColor("#" + tone(4)[1]))
+
     def sort_by(self, col):
         self.reverse = not self.reverse if self.sort_col == col else False
         self.sort_col = col
@@ -358,10 +367,13 @@ class FileList(QTableWidget):
                 for i, _ in self.entries():
                     self.setRowHidden(i, not self.match(i))
             for name, (index, rows) in self.groups.items():
-                matched = [i for i in rows if self.match(i)]
+                matched = []
                 folded = name in self.collapsed and not any(values)
                 for i in rows:
-                    self.setRowHidden(i, folded or not self.match(i))
+                    matches = self.match(i)
+                    if matches:
+                        matched.append(i)
+                    self.setRowHidden(i, folded or not matches)
                 self.setRowHidden(index, not matched)
                 item = self.item(index, 0)
                 count = sum(self.item(i, 0).checkState() == Qt.Checked for i in matched)

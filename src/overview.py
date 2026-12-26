@@ -1,15 +1,16 @@
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 import core as c
 import file_changes as fc
 from appearance import button, label, mark, panel, tone
 from sync import size
+from visuals import Bridge
 
 
 def build_stats(win, layout):
     h = QHBoxLayout()
-    h.setSpacing(14)
+    h.setSpacing(12)
     layout.addLayout(h)
     win.metrics = []
     for n, (caption, symbol, target) in enumerate(
@@ -20,8 +21,8 @@ def build_stats(win, layout):
             ("冲突与删除", "alert", 2),
         ]
     ):
-        box, row = panel("card", 8, 9, False)
-        row.addWidget(mark(symbol, n, 30, 17))
+        box, row = panel("card", 13, 10, False)
+        row.addWidget(mark(symbol, n, 36, 20))
         row.addWidget(label(caption, "sub"))
         row.addStretch()
         val = label("—", "num")
@@ -29,8 +30,7 @@ def build_stats(win, layout):
         row.addWidget(val)
         row.addSpacing(4)
         h.addWidget(box, 1)
-        box.setCursor(Qt.PointingHandCursor)
-        box.mousePressEvent = lambda event, t=target: win.tabs.setCurrentIndex(t)
+        box.action(caption, lambda t=target: win.tabs.setCurrentIndex(t))
 
 
 class Overview(QWidget):
@@ -38,24 +38,30 @@ class Overview(QWidget):
         super().__init__()
         self.win = win
         outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 12, 0, 0)
+        outer.setContentsMargins(0, 9, 0, 0)
         outer.setSpacing(14)
         self.directions = []
         self.repo_rows = []
         for index, title, tab in [(0, "文件传输", 1), (1, "Git 仓库", 3)]:
-            box, v = panel(pad=19, gap=10)
+            box, v = panel(pad=16, gap=8)
             outer.addWidget(box, 1)
             head = QHBoxLayout()
             v.addLayout(head)
+            head.setSpacing(9)
             head.addWidget(label(title, "h"))
+            if index:
+                head.addWidget(label(str(len(c.REPOS)), "pill"))
             head.addStretch()
-            jump = button("查看文件  ›" if not index else "查看仓库  ›", "", "link")
+            jump = button("查看文件" if not index else "查看仓库", "next", "link")
+            jump.setLayoutDirection(Qt.RightToLeft)
             jump.clicked.connect(lambda _, t=tab: win.tabs.setCurrentIndex(t))
             head.addWidget(jump)
             if index == 0:
+                self.bridge = Bridge()
+                v.addWidget(self.bridge, 1)
                 for i, side in enumerate(["desktop", "laptop"]):
-                    strip, row = panel("stripe", 13, 12, False)
-                    row.addWidget(mark(["forward", "back"][i], i, 34, 18))
+                    strip, row = panel("stripe", 8, 12, False)
+                    row.addWidget(mark(["forward", "back"][i], i, 28, 17))
                     row.addWidget(label(["台式机  →  笔记本", "笔记本  →  台式机"][i], "strong"))
                     row.addStretch()
                     count = label("—", "strong")
@@ -64,20 +70,47 @@ class Overview(QWidget):
                     v.addWidget(strip)
                 self.tip = label("", "sub")
                 self.tip.setWordWrap(True)
-                v.addStretch()
+                self.tip.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
                 v.addWidget(self.tip)
             else:
+                scroll = QScrollArea()
+                scroll.setFrameShape(QFrame.NoFrame)
+                scroll.setWidgetResizable(True)
+                scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                content = QWidget()
+                rows = QVBoxLayout(content)
+                rows.setContentsMargins(0, 2, 2, 0)
+                rows.setSpacing(9)
+                scroll.setWidget(content)
+                scroll.setStyleSheet(
+                    "QScrollArea, QScrollArea > QWidget > QWidget {background:transparent}"
+                )
+                scroll.viewport().setAutoFillBackground(False)
+                content.setAutoFillBackground(False)
+                v.addWidget(scroll, 1)
+                if not c.REPOS:
+                    rows.addStretch()
+                    rows.addWidget(mark("branch", 2, 42, 23), 0, Qt.AlignCenter)
+                    rows.addWidget(label("尚未登记 Git 仓库", "sub"), 0, Qt.AlignCenter)
                 for name in c.REPOS:
                     strip, row = panel("stripe", 9, 10, False)
-                    row.addWidget(mark("branch", 2, 27, 16))
-                    row.addWidget(label(name, "strong"))
-                    row.addStretch()
+                    row.addWidget(mark("branch", 2, 32, 18))
+                    caption = label(name, "strong")
+                    caption.setToolTip(name)
+                    caption.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                    detail = label("main", "small")
+                    detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                    meta = QVBoxLayout()
+                    meta.setSpacing(2)
+                    meta.addWidget(caption)
+                    meta.addWidget(detail)
+                    row.addLayout(meta, 1)
                     status = label("待扫描", "small")
                     row.addWidget(status)
-                    self.repo_rows.append((name, status))
-                    v.addWidget(strip)
+                    self.repo_rows.append((name, status, detail))
+                    rows.addWidget(strip)
+                rows.addStretch()
                 self.git_note = label("", "sub")
-                v.addStretch()
                 v.addWidget(self.git_note)
 
     def display(self, p=None, states=None):
@@ -102,15 +135,29 @@ class Overview(QWidget):
                 if scanned
                 else "—"
             )
-        for name, lab in self.repo_rows:
+        for name, lab, detail in self.repo_rows:
+            pair = p.get("git", {}).get(name, {}) if p else {}
+            refs = [(info.get("ref") or "")[:7] for info in pair.values()]
+            ref = next((x for x in refs if x), "")
+            change_count = sum(
+                len(info.get("changes", {})) + len(info.get("keys", {})) for info in pair.values()
+            )
+            revision = f"main   ·   {ref}" if ref else "main"
+            detail.setText(revision + (f"   ·   {change_count} 处修改" if change_count else ""))
             state = states.get(name, "未选中" if p else "待扫描")
             i = 0 if state == "已对齐" else 3 if state == "需处理" else 1 if name in states else 4
             fg, bg = tone(i)
             lab.setText(state)
-            lab.setStyleSheet(f"color:#{fg};background:#{bg};border-radius:6px;padding:4px 10px")
+            if lab.property("status_color") != fg:
+                lab.setProperty("status_color", fg)
+                lab.setStyleSheet(
+                    f"color:#{fg};background:#{bg};border-radius:8px;padding:4px 10px"
+                )
         if not p:
             self.tip.setText("扫描后显示两个方向的文件数和大小。")
-            self.git_note.setText("扫描将核对远端 main 分支。")
+            self.git_note.setText(
+                "扫描将核对远端 main 分支。" if c.REPOS else "可在首次配置中添加仓库。"
+            )
         else:
             self.tip.setText(
                 f"内容一致 {len(p['equal']):,} 个    ·    待建目录 {len(p['dirs'])} 个"

@@ -9,8 +9,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QPlainTextEdit,
-    QProgressBar,
-    QTabWidget,
     QVBoxLayout,
 )
 
@@ -22,6 +20,7 @@ from appearance import Picker, button, label, mark, panel, recolor_buttons
 from cx_backup_ui import CodexBackups
 from cx_selection import Selection
 from handoff_ui import DesktopReview, detail_lines, has_work
+from motion import FlowBar, MotionTabs, dissolve
 from sync import LABEL, Session, size
 from sync_confirmation import confirm_sync
 
@@ -76,14 +75,14 @@ class CodexDialog(QDialog):
         title.setSpacing(2)
         head.addLayout(title, 1)
         title.addWidget(label(name, "h"))
-        title.addWidget(
-            label(
-                "当前目录范围内的文件与 Git 仓库，加上所选 Codex 内容。双向核对后再确认。"
-                if switch
-                else "任一端近 14 天更新的主对话    ·    不含归档和子对话    ·    跟随项目移动",
-                "small",
-            )
+        hint = label(
+            "当前目录范围内的文件与 Git 仓库，加上所选 Codex 内容。双向核对后再确认。"
+            if switch
+            else "任一端近 14 天更新的主对话    ·    不含归档和子对话    ·    跟随项目移动",
+            "small",
         )
+        hint.setWordWrap(True)
+        title.addWidget(hint)
         self.route = label("", "small")
         head.addWidget(self.route)
         self.backup = button("旧备份", "backup", "plain")
@@ -134,7 +133,7 @@ class CodexDialog(QDialog):
         self.selection = Selection()
         self.desktop = None
         if switch:
-            self.tabs = QTabWidget()
+            self.tabs = MotionTabs()
             v.addWidget(self.tabs, 1)
             self.desktop = DesktopReview()
             self.tabs.addTab(self.desktop, "文件与 Git")
@@ -143,7 +142,7 @@ class CodexDialog(QDialog):
         else:
             v.addWidget(self.selection, 1)
         self.selection.changed.connect(self.count)
-        self.progress = QProgressBar()
+        self.progress = FlowBar()
         self.progress.setFixedHeight(4)
         self.progress.setTextVisible(False)
         self.progress.hide()
@@ -214,6 +213,7 @@ class CodexDialog(QDialog):
         self.snapshot = None
         self.go.setEnabled(False)
         self.selection.clear()
+        self.route.clear()
         if self.desktop:
             self.desktop.clear()
         self.flags["notes"].setEnabled(not self.memory.currentData())
@@ -400,6 +400,8 @@ class CodexDialog(QDialog):
         self.summary.setText(handoff.report(value))
         if value["errors"]:
             self.highlight(True)
+        elif self.snapshot and not handoff.issues(self.snapshot):
+            dissolve(self.go)
         self.messages = list(dict.fromkeys(value["errors"] + value["notes"] + self.messages))
         self.details.setVisible(bool(self.messages))
         if self.messages:

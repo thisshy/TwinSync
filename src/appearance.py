@@ -2,24 +2,31 @@
 
 import json
 import os
+from functools import lru_cache
 
 from PySide6.QtCore import QByteArray, QLibraryInfo, QPointF, QRectF, QSize, Qt, QTranslator
 from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QProxyStyle,
     QPushButton,
     QStyle,
+    QTableWidget,
     QTextEdit,
+    QTreeWidget,
     QVBoxLayout,
 )
 
 import core as c
+from motion import ActionButton, Emblem, enabled
+from visuals import Deck
 
 PREFS = c.STATE / "preferences.json"
 
@@ -58,6 +65,11 @@ def write_prefs(settings):
 
 
 SHAPES = {
+    "moon": '<path d="M20.5 14A9 9 0 1 1 10 3.5 7.7 7.7 0 0 0 20.5 14Z"/><path d="M17 3v5m-2.5-2.5h5"/>',
+    "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4L19 5"/>',
+    "search": '<circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/>',
+    "manual": '<path d="M3 6h9m6 0h3M3 12h2m6 0h10M3 18h10m6 0h2"/><circle cx="15" cy="6" r="2.5"/><circle cx="8" cy="12" r="2.5"/><circle cx="16" cy="18" r="2.5"/>',
+    "terminal": '<rect x="2" y="4" width="20" height="16" rx="4"/><path d="m7 9 3 3-3 3m6 0h4"/>',
     "chat": '<path d="M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-8l-6 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3ZM8 9h8m-8 4h5"/>',
     "calendar": '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18m-13 5h2m4 0h2"/>',
     "video": '<rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 8l6 4-6 4z" fill="currentColor" stroke="none"/>',
@@ -83,6 +95,7 @@ SHAPES = {
 }
 
 
+@lru_cache(maxsize=150)
 def icon(name, color="#087e70", px=20):
     svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{color}" color="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">{SHAPES[name]}</svg>'
     pix = QPixmap(px * 2, px * 2)
@@ -101,19 +114,21 @@ def tone(i=0):
             ("87bcff", "1c354e"),
             ("c1a9ff", "372d51"),
             ("ffbf78", "493626"),
-            ("a3b5c7", "263746"),
+            ("b4c7d8", "25384a"),
+            ("ff989c", "462833"),
         ][i]
     return [
         ("007869", "e0f6ef"),
         ("2468c2", "e6f0ff"),
         ("7050c6", "efeaff"),
         ("b95811", "fff0dc"),
-        ("627588", "eff3f7"),
+        ("5c7284", "eef3f8"),
+        ("bc323e", "ffedf0"),
     ][i]
 
 
 def mark(name, i=0, box=34, px=19):
-    lab = QLabel()
+    lab = Emblem() if box >= 34 else QLabel()
     lab.setAlignment(Qt.AlignCenter)
     lab.setFixedSize(box, box)
     lab.setProperty("art", f"{name} {i} {box} {px}")
@@ -131,7 +146,7 @@ def paint_mark(lab):
 
 
 def button(text, name="", style=""):
-    b = QPushButton(text)
+    b = ActionButton(text)
     b.setObjectName(style)
     b.setCursor(Qt.PointingHandCursor)
     if name:
@@ -143,14 +158,17 @@ def label(text="", style=""):
     widget = QLabel(text)
     widget.setObjectName(style)
     widget.setTextFormat(Qt.PlainText)
+    if style in ("pill", "route"):
+        widget.setFixedHeight(24)
+        widget.setAlignment(Qt.AlignCenter)
     return widget
 
 
 def panel(name="panel", pad=18, gap=8, vertical=True):
-    w = QFrame()
+    w = Deck() if name == "card" else QFrame()
     w.setObjectName(name)
     layout = (QVBoxLayout if vertical else QHBoxLayout)(w)
-    layout.setContentsMargins(pad, pad, pad, pad)
+    layout.setContentsMargins(pad, pad, pad, pad + (4 if name == "card" else 0))
     layout.setSpacing(gap)
     return w, layout
 
@@ -200,9 +218,46 @@ def set_details(box, text):
         editor.setFixedHeight(196)
 
 
+def section(title, symbol, color=0):
+    row = QHBoxLayout()
+    row.setSpacing(10)
+    row.addWidget(mark(symbol, color, 36, 20))
+    row.addWidget(label(title, "h"))
+    row.addStretch()
+    return row
+
+
+class EmptyState(QLabel):
+    """A non-interactive prompt in a list viewport, outside its data model."""
+
+    def __init__(self, view, text, symbol="folder"):
+        super().__init__(text)
+        self.setObjectName("sub")
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAlignment(Qt.AlignCenter)
+        self.setWordWrap(True)
+        self.setMinimumSize(0, 0)
+        self.setTextFormat(Qt.PlainText)
+        content = QVBoxLayout(view.viewport())
+        content.setSpacing(10)
+        content.addStretch()
+        self.art = mark(symbol, 4, 44, 23)
+        self.art.setAttribute(Qt.WA_TransparentForMouseEvents)
+        content.addWidget(self.art, 0, Qt.AlignHCenter)
+        content.addWidget(self)
+        content.addStretch()
+        self.hide()
+
+    def setVisible(self, on):
+        self.art.setVisible(on)
+        super().setVisible(on)
+
+
 def apply_theme(win, dark):
     app = QApplication.instance()
+    changed = app.property("twDark") != dark
     app.setProperty("twDark", dark)
+    app.setProperty("reduceMotion", bool(getattr(win, "prefs", {}).get("reduce_motion", False)))
     if not app.property("twStyle"):
         translator = QTranslator(app)
         if translator.load("qtbase_zh_CN", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
@@ -211,8 +266,8 @@ def apply_theme(win, dark):
         app.setProperty("twStyle", True)
     bg, paper, ink, muted, line, alt, tag, accent, hover, sel, weak = (
         (
-            "#101820",
-            "#18232e",
+            "#101923",
+            "#192632",
             "#edf4fb",
             "#a4b6c7",
             "#2c3c4b",
@@ -225,12 +280,12 @@ def apply_theme(win, dark):
         )
         if dark
         else (
-            "#f6f9fb",
+            "#f4f8fb",
             "#ffffff",
-            "#142c3d",
+            "#162e41",
             "#566e82",
             "#dfe8ee",
-            "#fbfcfd",
+            "#f6f9fc",
             "#eaf0f5",
             "#007668",
             "#edf8f6",
@@ -258,14 +313,17 @@ def apply_theme(win, dark):
         palette.setColor(role, QColor(color))
     palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(weak))
     app.setPalette(palette)
-    app.setStyleSheet(f"""
+    if changed or not app.styleSheet():
+        app.setStyleSheet(f"""
     QWidget{{color:{ink};font:10pt 'Microsoft YaHei UI'}}
     QMainWindow,QDialog,QMessageBox,QWidget#canvas{{background:{bg}}}
-    QFrame#panel,QFrame#card,QFrame#toolbar{{background:{paper};border:1px solid {line};border-radius:13px}}
+    QFrame#panel,QFrame#toolbar{{background:{paper};border:1px solid {line};border-radius:14px}}
     QFrame#stripe{{background:{alt};border-radius:10px}}
     QLabel{{background:transparent;border:none}}
-    QLabel#brand{{font:700 20pt 'Segoe UI';letter-spacing:-1px}}
-    QLabel#num{{font:600 15pt 'Segoe UI'}}
+    QLabel#brand{{font:700 18pt 'Segoe UI';letter-spacing:-1px}}
+    QLabel#island{{font-weight:600;font-size:9pt}}
+    QLabel#route{{color:{accent};background:{hover};border-radius:10px;padding:4px 9px;font-size:9pt;font-weight:600}}
+    QLabel#num{{font:600 17pt 'Segoe UI'}}
     QLabel#count{{font:600 13pt 'Segoe UI'}}
     QLabel#small,QLabel#sub{{color:{muted};font-size:9pt}}
     QLabel#sub{{font-size:10pt}}
@@ -273,13 +331,18 @@ def apply_theme(win, dark):
     QLabel#strong{{font-weight:600}}
     QLabel#ok{{color:{accent};font-weight:600}}
     QLabel#pill{{background:{tag};color:{muted};padding:3px 8px;border-radius:6px;font:600 9pt 'Segoe UI'}}
-    QPushButton,QComboBox,QLineEdit{{background:{paper};border:1px solid {line};border-radius:7px;min-height:20px;padding:6px 11px}}
-    QPushButton:hover,QComboBox:hover,QLineEdit:focus{{border-color:{accent};background:{hover}}}
+    QPushButton,QComboBox,QLineEdit{{background:{paper};border:1px solid {line};border-radius:9px;min-height:20px;padding:6px 10px}}
+    QPushButton:hover,QComboBox:hover,QComboBox:focus,QLineEdit:focus{{border-color:{accent};background:{hover}}}
     QPushButton#plain,QPushButton#link{{background:transparent;border:1px solid transparent;padding:6px 10px}}
     QPushButton#plain:hover,QPushButton#link:hover{{background:{tag}}}
     QPushButton#link{{color:{accent};font-weight:600}}
-    QPushButton#primary{{background:#00796a;color:#fff;border:1px solid #00796a;font-weight:600;padding:6px 17px}}
-    QPushButton#primary:hover{{background:#006759}}
+    QPushButton#primary{{background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #008977,stop:1 #006f68);color:#fff;border:1px solid #007f70;font-weight:600;padding:6px 16px}}
+    QPushButton#plain:focus,QPushButton#link:focus,QPushButton:focus{{border:1px solid {accent}}}
+    QPushButton#primary:focus{{border-color:#59dbc8}}
+    QPushButton:pressed,QPushButton#link:pressed,QPushButton#plain:pressed{{background:{sel}}}
+    QPushButton#primary:pressed{{background:#035e58}}
+    QFrame#rule{{background:{line};border:none}}
+    QPushButton#primary:hover{{background:#00786c}}
     QPushButton:disabled,QPushButton#primary:disabled{{background:{tag};color:{weak};border:1px solid {tag}}}
     QComboBox{{padding-right:26px}}
     QComboBox::down-arrow{{image:none;width:0;height:0}}
@@ -293,23 +356,32 @@ def apply_theme(win, dark):
     QComboBox QAbstractItemView,QTreeWidget,QListView{{background:{paper};selection-background-color:{sel};selection-color:{ink};color:{ink};outline:none}}
     QTreeWidget{{border:1px solid {line};border-radius:8px;padding:6px}}
     QTreeWidget::item{{height:30px}}
-    QCheckBox{{spacing:9px}}
+    QCheckBox,QRadioButton{{spacing:8px}}
+    QRadioButton::indicator{{width:14px;height:14px;border-radius:8px;background:{paper};border:1px solid {weak}}}
+    QRadioButton::indicator:checked{{width:8px;height:8px;border-radius:8px;background:{paper};border:4px solid {accent}}}
+    QRadioButton:checked{{color:{accent};font-weight:600}}
+    QCheckBox:disabled,QRadioButton:disabled,QComboBox:disabled,QLineEdit:disabled{{color:{weak}}}
     QTabWidget::pane{{border:0;background:transparent}}
     QTabBar{{background:transparent}}
-    QTabBar::tab{{color:{muted};margin-right:15px;padding:8px 12px;border-bottom:3px solid transparent}}
+    QTabBar::tab{{color:{muted};margin-right:0px;padding:9px 17px 11px;border:0}}
     QTabBar::tab:hover{{color:{ink}}}
-    QTabBar::tab:selected{{color:{accent};font-weight:600;border-color:{accent}}}
+    QTabBar::tab:selected{{color:{accent};font-weight:600}}
     QTableWidget,QPlainTextEdit,QTextEdit{{background:{paper};color:{ink};alternate-background-color:{alt};border:1px solid {line};border-radius:10px;selection-background-color:{sel};selection-color:{ink};outline:none;padding:4px}}
     QPlainTextEdit,QTextEdit{{padding:12px}}
     QMessageBox{{background:{paper}}}
     QMessageBox QTextEdit,QMessageBox QPlainTextEdit{{background:#ffffff;color:#142c3d;border:1px solid #cfdae5;border-radius:6px;padding:7px;selection-background-color:#ccece6;selection-color:#142c3d}}
     QAbstractSpinBox{{background:{paper};color:{ink};border:1px solid {line};padding:5px}}
-    QHeaderView::section{{background:{tag};color:{ink};font-weight:500;border:none;padding:8px}}
+    QHeaderView::section{{background:{alt};color:{muted};font-size:9pt;font-weight:600;border:none;padding:9px 8px}}
     QHeaderView,QTableCornerButton::section{{background:{paper};border:0}}
     QProgressBar{{border:none;background:{tag};border-radius:2px}}QProgressBar::chunk{{background:#0caa91;border-radius:2px}}
     QToolTip{{background:{paper};color:{ink};padding:6px;border:1px solid {line}}}
     QScrollBar:vertical{{background:{alt};width:10px}}
-    QScrollBar::handle:vertical{{background:{line};border-radius:4px;min-height:28px}}
+    QScrollBar::handle:vertical{{background:{weak};border-radius:4px;min-height:28px}}
+    QScrollBar:horizontal{{background:{alt};height:10px}}
+    QScrollBar::handle:horizontal{{background:{weak};border-radius:4px;min-width:28px}}
+    QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal{{width:0}}
+    QScrollBar::handle:hover{{background:{accent}}}
+    QScrollBar::add-page,QScrollBar::sub-page{{background:transparent}}
     QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{{height:0}}
     """)
     for lab in win.findChildren(QLabel):
@@ -318,10 +390,29 @@ def apply_theme(win, dark):
     recolor_buttons(win)
 
 
+def paint_button(b):
+    if name := b.property("symbol"):
+        color = (
+            "#ffffff"
+            if b.objectName() == "primary"
+            else "#" + tone(0 if b.objectName() == "link" else 4)[0]
+        )
+        b.setIcon(icon(name, color, 18))
+        b.setIconSize(QSize(17, 17))
+
+
 def recolor_buttons(win):
     for b in win.findChildren(QPushButton):
-        if name := b.property("symbol"):
-            b.setIcon(
-                icon(name, "#ffffff" if b.objectName() == "primary" else "#" + tone(4)[0], 18)
-            )
-            b.setIconSize(QSize(17, 17))
+        paint_button(b)
+    for view in win.findChildren(QTableWidget) + win.findChildren(QTreeWidget):
+        view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        view.setMouseTracking(True)
+        if isinstance(view, QTreeWidget):
+            view.setAnimated(enabled())
+    for edit in win.findChildren(QLineEdit):
+        if edit.placeholderText().startswith("搜索"):
+            search = icon("search", "#" + tone(4)[0], 16)
+            if not hasattr(edit, "search_action"):
+                edit.search_action = edit.addAction(search, QLineEdit.LeadingPosition)
+            else:
+                edit.search_action.setIcon(search)
