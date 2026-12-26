@@ -9,8 +9,16 @@ from cx_store import Store
 from folder_roots import external_check, external_config, external_save, scope_info
 from qingli_calendar import calendar_details, calendar_export, calendar_merge, calendar_preview
 from qingli_store import qingli_export, qingli_merge, qingli_preview
+from zhiji_store import (
+    zhiji_details,
+    zhiji_export,
+    zhiji_index,
+    zhiji_mark,
+    zhiji_merge,
+    zhiji_preview,
+)
 
-VERSION = "3.5.1"
+VERSION = "3.6.0"
 OPS = {
     fn.__name__: fn
     for fn in (
@@ -26,6 +34,12 @@ OPS = {
         qingli_preview,
         qingli_export,
         qingli_merge,
+        zhiji_preview,
+        zhiji_index,
+        zhiji_details,
+        zhiji_export,
+        zhiji_merge,
+        zhiji_mark,
         c.folders,
         c.file_scan,
         c.move_candidates,

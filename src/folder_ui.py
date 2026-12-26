@@ -182,7 +182,8 @@ class Scopes(QDialog):
         self.detail.setWordWrap(True)
         v.addWidget(self.detail)
         apps = label(
-            "晴历和 Codex 仅展示数据目录，请从主窗口单独同步，不参与「全部目录」。", "small"
+            "晴历、知己和 Codex 仅展示数据目录，请从主窗口单独同步，不参与「全部目录」。",
+            "small",
         )
         apps.setWordWrap(True)
         v.addWidget(apps)
@@ -250,7 +251,7 @@ class Scopes(QDialog):
         self.inspect(self.tree.currentItem())
 
     def insert_apps(self):
-        for name, symbol in (("晴历", "calendar"), ("Codex", "branch")):
+        for name, symbol in (("晴历", "calendar"), ("知己", "chat"), ("Codex", "branch")):
             node = QTreeWidgetItem(self.tree)
             node.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             node.setText(0, " " + name)
@@ -258,11 +259,12 @@ class Scopes(QDialog):
             node.setText(3, "独立手动")
             for column, side in enumerate(roots.SIDES, 1):
                 data = self.info.get(side, self.cached)
-                path = (
-                    data.get("calendar", r"%LOCALAPPDATA%\QingLi\Sync")
-                    if name == "晴历"
-                    else str(PureWindowsPath(data.get("home", roots.PROFILE)) / ".codex")
-                )
+                if name == "晴历":
+                    path = data.get("calendar", r"%LOCALAPPDATA%\QingLi\Sync")
+                elif name == "知己":
+                    path = data.get("zhiji", r"D:\长期使用\知己\data")
+                else:
+                    path = str(PureWindowsPath(data.get("home", roots.PROFILE)) / ".codex")
                 node.setText(column, path)
                 node.setToolTip(column, path)
             node.setToolTip(0, "通过主窗口单独操作，仅同步选定的数据")

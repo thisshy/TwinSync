@@ -11,6 +11,7 @@ from pathlib import Path, PureWindowsPath
 
 import core as c
 
+ZHIJI_HOME = Path(r"D:\长期使用\知己")
 SIDES = ("desktop", "laptop")
 LABEL = {"desktop": "台式机", "laptop": "笔记本"}
 # A vertical bar cannot be part of a real desktop filename. Registrations get
@@ -97,6 +98,7 @@ def overlaps(a, b):
 
 def _safe_root(value):
     folder = Path(expand(value, Path.home()))
+    require(not overlaps(folder, ZHIJI_HOME), "知己数据请使用独立入口")
     require(not overlaps(folder, c.ROOT), "已在桌面同步范围内，请直接勾选桌面目录")
     require(
         not folder.is_relative_to(c.HOME) and not folder.is_relative_to(c.STATE),
@@ -311,6 +313,7 @@ def scope_info():
     return dict(
         desktop=str(c.ROOT),
         calendar=str(Path(os.environ["LOCALAPPDATA"]) / "QingLi" / "Sync"),
+        zhiji=str(ZHIJI_HOME / "data"),
         home=str(Path.home()),
         folders=c.folders(),
         config=data,

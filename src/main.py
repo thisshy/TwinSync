@@ -181,7 +181,7 @@ class Window(QMainWindow):
         v.setSpacing(8)
         h = QHBoxLayout()
         v.addLayout(h)
-        h.setSpacing(10)
+        h.setSpacing(4)
         logo = QLabel()
         logo.setPixmap(self.windowIcon().pixmap(QSize(38, 38), self.devicePixelRatioF()))
         h.addWidget(logo)
@@ -190,19 +190,21 @@ class Window(QMainWindow):
         h.addStretch()
         self.badge = label("检测连接中", "small")
         h.addWidget(self.badge)
-        h.addSpacing(5)
         self.log = button("历史", "history", "plain")
         self.vault = button("旧备份", "backup", "plain")
         self.config = button("设置", "settings", "plain")
         self.qingli = button("晴历", "calendar", "plain")
         self.qingli.setToolTip("单独检查晴历数据，点击同步晴历后才会合并")
         self.qingli.clicked.connect(self.open_qingli)
+        self.zhiji = button("知己", "chat", "plain")
+        self.zhiji.setToolTip("单独预览知己数据，点击「同步知己」后才会合并")
+        self.zhiji.clicked.connect(self.open_zhiji)
         self.codex = button("Codex", "branch", "link")
         self.codex.setToolTip("同步最近两周的 Codex 主对话、规则、记忆与自定义技能")
         self.vault.setVisible(c.has_legacy_backups("backups"))
         self.vault.setToolTip("仅供恢复旧版留下的文件。新同步直接覆盖。")
         self.codex.clicked.connect(self.open_codex)
-        for b in (self.qingli, self.codex, self.log, self.vault, self.config):
+        for b in (self.qingli, self.zhiji, self.codex, self.log, self.vault, self.config):
             h.addWidget(b)
         tools, bar = panel("toolbar", 10, 9, False)
         v.addWidget(tools)
@@ -448,12 +450,14 @@ class Window(QMainWindow):
         if online is False:
             self.route = ""
         if online and self.route:
-            text += "    ·    " + self.route
-        self.badge.setText("●   台式机   ⇄   笔记本    ·    " + text)
+            text += "  ·  " + self.route
         self.badge.setStyleSheet(
-            f"color:#{fg};background:#{bg};padding:7px 13px;border-radius:14px;font-weight:600"
+            f"color:#{fg};background:#{bg};padding:7px 10px;border-radius:14px;font-weight:600"
         )
-        self.badge.setToolTip("当前线路按 SSH 登录耗时选择。可在设置中测试或切换。")
+        self.badge.setText(self.badge.fontMetrics().elidedText("●  " + text, Qt.ElideRight, 206))
+        self.badge.setToolTip(
+            "台式机 ⇄ 笔记本  ·  " + text + "\n当前线路按 SSH 登录耗时选择。可在设置中测试或切换。"
+        )
 
     def remember(self):
         self.prefs.update(
@@ -549,13 +553,25 @@ class Window(QMainWindow):
             return
         from qingli_ui import QingLiDialog
 
+        self.open_app_dialog(QingLiDialog)
+
+    def open_zhiji(self):
+        if self.busy:
+            return
+        from zhiji_ui import ZhijiDialog
+
+        self.open_app_dialog(ZhijiDialog)
+
+    def open_app_dialog(self, dialog_type):
+        active = self.pulse.isActive()
         self.pulse.stop()
         try:
-            dialog = QingLiDialog(self)
+            dialog = dialog_type(self)
             dialog.exec()
             dialog.deleteLater()
         finally:
-            self.pulse.start()
+            if active:
+                self.pulse.start()
 
     def open_manual(self):
         if self.busy:
@@ -637,6 +653,7 @@ class Window(QMainWindow):
             self.config,
             self.vault,
             self.qingli,
+            self.zhiji,
             self.codex,
             self.switch,
             self.manual_btn,
@@ -714,6 +731,7 @@ class Window(QMainWindow):
             self.config,
             self.vault,
             self.qingli,
+            self.zhiji,
             self.codex,
             self.switch,
             self.manual_btn,

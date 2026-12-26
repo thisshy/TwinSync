@@ -58,6 +58,7 @@ def write_prefs(settings):
 
 
 SHAPES = {
+    "chat": '<path d="M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-8l-6 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3ZM8 9h8m-8 4h5"/>',
     "calendar": '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18m-13 5h2m4 0h2"/>',
     "video": '<rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 8l6 4-6 4z" fill="currentColor" stroke="none"/>',
     "desktop": '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/>',
