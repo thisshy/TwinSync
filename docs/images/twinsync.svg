@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="248" viewBox="0 0 1200 248" role="img" aria-labelledby="name description">
+  <title id="name">TwinSync · 换台电脑，接着做。</title>
+  <desc id="description">台式机与笔记本之间通过 TwinSync 双向传输。</desc>
+  <defs>
+    <linearGradient id="night" x2="1" y2=".5">
+      <stop stop-color="#061c29"/><stop offset=".56" stop-color="#092333"/><stop offset="1" stop-color="#101c37"/>
+    </linearGradient>
+    <radialGradient id="aqua">
+      <stop stop-color="#0dceba" stop-opacity=".28"/><stop offset="1" stop-color="#0dceba" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ice">
+      <stop stop-color="#417fff" stop-opacity=".36"/><stop offset="1" stop-color="#7283ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sea" x2=".84" y2="1">
+      <stop stop-color="#57ebce"/><stop offset="1" stop-color="#04b6af"/>
+    </linearGradient>
+    <linearGradient id="sky" x2=".8" y2="1">
+      <stop stop-color="#8de7ff"/><stop offset="1" stop-color="#5593ff"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="1" x2=".7" y2="0">
+      <stop stop-color="#13e4ba" stop-opacity=".42"/><stop offset="1" stop-color="#32dfe4" stop-opacity=".07"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="1" y1="1" x2=".2" y2="0">
+      <stop stop-color="#468aff" stop-opacity=".62"/><stop offset="1" stop-color="#6dd9fa" stop-opacity=".09"/>
+    </linearGradient>
+    <linearGradient id="wire">
+      <stop stop-color="#40f7d5"/><stop offset=".5" stop-color="#96ffed"/><stop offset="1" stop-color="#789fff"/>
+    </linearGradient>
+    <linearGradient id="badge" x2="1" y2="1">
+      <stop stop-color="#0aa797"/><stop offset="1" stop-color="#00635e"/>
+    </linearGradient>
+    <pattern id="dots" patternUnits="userSpaceOnUse" width="21" height="21">
+      <circle cx="1.5" cy="1.5" r="1.15" fill="#93d7f8" opacity=".18"/>
+    </pattern>
+    <clipPath id="banner"><rect width="1200" height="248" rx="25"/></clipPath>
+    <path id="tile" d="M-112 0Q-121-4-111-8L-7-44Q0-47 7-44L111-8Q121-4 112 0L8 39Q0 42-8 39Z"/>
+    <g id="stars">
+      <path d="M0-7Q0 0-7 0Q0 0 0 7Q0 0 7 0Q0 0 0-7" fill="currentColor"/>
+      <circle r="2" fill="white"/>
+    </g>
+    <g id="streamlines" fill="none" stroke="url(#wire)" stroke-width="1.6">
+      <path d="M682 116C731 30 784 110 828 116S932 198 990 116" opacity=".25"/>
+      <path d="M682 116C731 59 784 102 828 116S932 171 990 116" opacity=".48"/>
+      <path d="M682 116C731 77 777 118 828 116S932 157 990 116" opacity=".86"/>
+      <path d="M682 116C731 155 787 115 828 116S932 75 990 116" opacity=".86"/>
+      <path d="M682 116C731 173 787 130 828 116S932 61 990 116" opacity=".48"/>
+      <path d="M682 116C731 202 784 122 828 116S932 34 990 116" opacity=".25"/>
+    </g>
+  </defs>
+  <g clip-path="url(#banner)">
+    <rect width="1200" height="248" fill="url(#night)"/>
+    <ellipse cx="61" cy="-94" rx="423" ry="239" fill="url(#aqua)"/>
+    <rect x="412" width="788" height="248" fill="url(#dots)"/>
+    <ellipse cx="622" cy="137" rx="240" ry="213" fill="url(#aqua)"/>
+    <ellipse cx="1058" cy="132" rx="233" ry="204" fill="url(#ice)"/>
+    <g stroke="#99e6ff" opacity=".1" stroke-width="1" fill="none">
+      <path d="M347 248 994 0m-401 248L1200 16M1077 248 430 0m770 201L677 0"/>
+      <path d="M661 248 1200 42M1200 176 741 0"/>
+    </g>
+    <g font-family="'Segoe UI',Arial,sans-serif">
+      <text x="65" y="124" fill="#f4fcff" font-size="86" font-weight="700" letter-spacing="-4">Twin<tspan fill="#6ef0d1">Sync</tspan></text>
+      <text x="71" y="184" font-family="'Microsoft YaHei UI','PingFang SC','Noto Sans CJK SC',sans-serif" font-size="31" font-weight="500" letter-spacing="3" fill="#daeff7">换台电脑，接着做。</text>
+    </g>
+
+    <use xlink:href="#streamlines"/>
+    <g fill="#8affed"><circle cx="750" cy="98" r="3.8"/><circle cx="723" cy="149" r="2.8"/><circle cx="779" cy="128" r="2"/></g>
+    <g fill="#9cdcff"><circle cx="909" cy="92" r="3"/><circle cx="947" cy="130" r="3.8"/><circle cx="884" cy="143" r="2"/></g>
+    <use xlink:href="#stars" x="503" y="83" color="#75ffe5"/>
+    <use xlink:href="#stars" x="730" y="42" color="#75ffe5"/>
+    <use xlink:href="#stars" x="934" y="194" color="#9bd2ff"/>
+    <use xlink:href="#stars" x="1148" y="87" color="#9bd2ff"/>
+
+    <!-- The two layered work surfaces share one perspective. -->
+    <g transform="translate(606 170)" stroke="#51efd3" stroke-width="1.45">
+      <use xlink:href="#tile" y="17" fill="#12494e" fill-opacity=".42" stroke-opacity=".34"/>
+      <use xlink:href="#tile" y="9" fill="#0b5658" fill-opacity=".7" stroke-opacity=".56"/>
+      <use xlink:href="#tile" fill="url(#screen)"/>
+      <path d="M-44 1-13-10H13L44 1 0 16Z" fill="#0b3e47"/>
+      <path d="M-10-32H10V2L0 6-10 2Z" fill="#0e6869"/>
+      <g transform="matrix(1 .125 0 1 -80 -132)">
+        <rect x="-5" y="3" width="158" height="97" rx="10" fill="#0f4f55" stroke="#2d9c98"/>
+        <rect width="158" height="97" rx="10" fill="#092e3c" stroke-width="2"/>
+        <rect x="6" y="6" width="146" height="79" rx="5" fill="url(#screen)" stroke="none"/>
+        <g fill="none" stroke-linecap="round" stroke-width="4">
+          <path d="M21 23h27m-27 11h10m8 0h28M21 45h21" stroke="#87ffea" opacity=".8"/>
+          <path d="M21 56h39m-39 11h21m9 0h17" opacity=".45"/>
+        </g>
+        <path d="M91 39v-6a3 3 0 0 1 3-3h12l6 6h20q4 0 4 4v21q0 4-4 4H94a4 4 0 0 1-4-4Z" fill="url(#sea)" stroke="#a1ffef"/>
+        <path d="M91 42h44" stroke="#d3fff7"/>
+        <circle cx="79" cy="91" r="1.4" fill="#baf9ed"/>
+      </g>
+    </g>
+    <g transform="translate(1050 170)" stroke="#81c7ff" stroke-width="1.45">
+      <use xlink:href="#tile" y="17" fill="#244482" fill-opacity=".55" stroke-opacity=".38"/>
+      <use xlink:href="#tile" y="9" fill="#163c77" stroke-opacity=".5"/>
+      <use xlink:href="#tile" fill="url(#glass)"/>
+      <g transform="matrix(1 -.15 0 1 -57 -96)">
+        <rect x="4" y="1" width="132" height="83" rx="8" fill="#264f8e" stroke="#638cd0"/>
+        <rect width="132" height="83" rx="8" fill="#0a2947" stroke-width="2"/>
+        <rect x="6" y="6" width="120" height="71" rx="4" fill="url(#glass)" stroke="none"/>
+        <path d="M50 22h32a6 6 0 0 1 6 6v21a6 6 0 0 1-6 6H61L45 64V29a6 6 0 0 1 5-7Z" fill="url(#sky)" stroke="#c8f2ff"/>
+        <path d="M55 34h23m-23 9h14" fill="none" stroke="#17477a" stroke-linecap="round" stroke-width="3"/>
+        <path d="M0 83h133l-29 24q-2 2-7 2H-25q-6 0-6-5Z" fill="#254d86"/>
+        <path d="M0 83h133l-28 21H-31Z" fill="#70b7ef" stroke="#c6edff"/>
+        <path d="M5 88h109l-11 8H-7Z" fill="#295481" stroke="none"/>
+        <path d="M40 101h22" stroke="#325b8c" stroke-width="2.5" stroke-linecap="round"/>
+      </g>
+    </g>
+    <!-- TwinSync app mark -->
+    <g transform="translate(835 116)">
+      <circle r="62" fill="url(#night)" stroke="#81ffe4" stroke-opacity=".21" stroke-dasharray="3 5"/>
+      <circle r="52" fill="url(#aqua)" stroke="#61f0d4" stroke-opacity=".4"/>
+      <rect x="-38" y="-38" width="76" height="76" rx="19" stroke="#7ffff1" stroke-width="1.8" fill="url(#badge)"/>
+      <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="5.8">
+        <path d="M-21-11H20L9-22M20-11 9 0" stroke="#fff"/>
+        <path d="M21 11H-20L-9 22M-20 11-9 0" stroke="#90ffdf"/>
+      </g>
+    </g>
+  </g>
+</svg>
