@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  在两台电脑间同步<strong>文件、Git 仓库和 Codex 对话</strong>
+  双向同步<strong>文件、Git 仓库和 Codex 对话</strong>
 </p>
 
 <p align="center">
