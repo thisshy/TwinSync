@@ -208,7 +208,7 @@ class Window(QMainWindow):
         self.qingli.setToolTip("单独检查晴历数据，点击同步晴历后才会合并")
         self.qingli.clicked.connect(self.open_qingli)
         self.zhiji = button("知己", "chat", "plain")
-        self.zhiji.setToolTip("单独预览知己数据，点击「同步知己」后才会合并")
+        self.zhiji.setToolTip("手动选择方向，用一台电脑的知己记录覆盖另一台")
         self.zhiji.clicked.connect(self.open_zhiji)
         self.codex = button("Codex", "terminal", "link")
         self.codex.setToolTip("同步最近两周的 Codex 主对话、规则、记忆与自定义技能")

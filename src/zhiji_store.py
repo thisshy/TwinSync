@@ -7,22 +7,18 @@ sessions, backups and unclassified conversation titles stay on their machine.
 import base64
 import hashlib
 import json
-import os
 import re
 import sqlite3
-import tempfile
-import time
 import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
-import core as c
 from folder_roots import ZHIJI_HOME
 
 SIDES = ("desktop", "laptop")
 TYPES = {
     "thread": "对话",
-    "message": "对话",
+    "message": "消息",
     "insight": "洞察与回顾",
     "question": "洞察与回顾",
     "reflection": "洞察与回顾",
@@ -33,13 +29,12 @@ TYPES = {
     "memory": "记忆与归属",
     "preference": "偏好设置",
 }
-EDITABLE = {"identity", "feedback", "answer", "preference"}
-CHANGED = "知己记录已变化，请重新检查。已完成的更新会保留。"
+CHANGED = "知己记录已变化，请重新检查后再确认方向。"
 INVALID = "知己数据格式不兼容，请核对两台电脑的知己版本。"
 MISSING = "请先安装并启动一次知己，再重新检查。"
 BUSY = "暂时无法读取或保存知己数据，请稍后重新检查。"
 LIMIT = 128 * 1024 * 1024
-LARGE = "本次知己数据超出单批大小，未继续合并。"
+LARGE = "本次知己数据超出单批大小，未执行覆盖。"
 MAX_ITEM = 4 * 1024 * 1024
 
 
@@ -96,33 +91,21 @@ def bucket(key):
 
 def metadata(key, row):
     """No prompts, names, answers or summaries are part of preview data."""
-    kind = kind_of(key)
+    kind_of(key)
+    require(isinstance(row, (list, tuple)) and len(row) == 4)
     body, rev, origin, deleted = row
     require(type(rev) is int and 0 < rev < 2**63 - 1 and origin in SIDES)
     require(type(deleted) is int and deleted in (0, 1) and isinstance(body, str))
     payload = body.encode()
     require(len(payload) <= MAX_ITEM, LARGE)
-    logical = 0
-    refs = []
     if deleted:
         require(body == "{}")
-    elif kind in {"thread", "identity", "insight", "question", "memory", "report", "reflection"}:
-        value = json.loads(body)
-        require(isinstance(value, dict))
-        if kind == "thread":
-            logical = int(value["updated"])
-        elif kind == "identity":
-            require(value["owner"] in ("mine", "unknown", "other"))
-            logical = value["owner"]
-        else:
-            logical = int(value.get("ts", 0))
-            refs = sorted({r["tid"] for r in value.get("refs", [])})
-    return [sha(bytes([deleted]) + payload), rev, origin, deleted, logical, refs]
+    return [sha(bytes([deleted]) + payload), deleted]
 
 
 def validate(key, row):
     meta = metadata(key, row)
-    if not meta[3]:
+    if not meta[1]:
         kind = kind_of(key)
         data = json.loads(row[0])
         require(isinstance(data, dict))
@@ -133,10 +116,16 @@ def validate(key, row):
             require(data.get("id") == key.partition(":")[2] and isinstance(data.get("title"), str))
         elif kind == "preference":
             require(key == "preference:main" and set(data) <= {"name", "time", "enabled", "notify"})
+        elif key.startswith(("feedback:journey:", "feedback:letter:")):
+            require(data.get("id") == key and isinstance(data.get("refs"), list))
+        elif key.startswith(("feedback:pin:", "feedback:read:")):
+            require(set(data) == {"refs"} and isinstance(data["refs"], list))
         elif kind in ("answer", "feedback"):
             field = "question" if kind == "answer" else "id"
             require(data.get(field) == key.partition(":")[2])
-        elif kind != "identity":
+        elif kind == "identity":
+            require(data.get("owner") in ("mine", "unknown", "other"))
+        else:
             require(data.get("id") == key)
     return meta
 
@@ -145,8 +134,7 @@ def _catalog(db):
     # A global version lets us reject stale requests, including a write undone
     # after preview. Local sequence numbers never enter the content comparison.
     summaries = {}
-    edits = {}
-    owners = {}
+    excluded = set()
     groups = {}
     high = 0
     for key, kind, body, rev, origin, deleted, seq in db.execute(
@@ -160,48 +148,20 @@ def _catalog(db):
         if b not in groups:
             groups[b] = hashlib.sha256()
         groups[b].update(encode([key, meta[0]]))
-        if kind in EDITABLE:
-            edits[sha(key.encode())] = meta[0]
         if kind == "identity" and not deleted:
-            owners[key.partition(":")[2]] = meta[4]
+            owner = json.loads(body)["owner"]
+            require(owner in ("mine", "unknown", "other"))
+            if owner != "mine":
+                excluded.add(key.partition(":")[2])
     groups = {k: h.hexdigest() for k, h in groups.items()}
     stamp = sha(encode([high, groups]))
-    return dict(groups=groups, stamp=stamp, owners=owners), summaries, edits
-
-
-def _summary(key, data):
-    kind = kind_of(key)
-    if kind == "identity":
-        return {"mine": "本人", "unknown": "待确认", "other": "其他人"}[data["owner"]]
-    if kind == "preference":
-        return " · ".join(
-            [
-                data.get("name", ""),
-                data.get("time", ""),
-                "启用分析" if data.get("enabled") else "暂停分析",
-                "提醒" if data.get("notify") else "不提醒",
-            ]
-        )
-    if kind == "feedback":
-        return (
-            ("已收藏 · " if data.get("star") else "")
-            + {"agree": "认可", "disagree": "不认可", "later": "稍后", "": "未评价"}.get(
-                data.get("vote", ""), "未评价"
-            )
-            + "\n"
-            + data.get("note", "")
-        )
-    if kind == "answer":
-        return "已跳过" if data.get("skip") else data.get("text", "")
-    raise Issue(INVALID)
+    return dict(groups=groups, stamp=stamp), summaries, excluded
 
 
 class ZhijiStore:
-    def __init__(self, root, state, side):
+    def __init__(self, root):
         self.root = Path(root)
         self.path = self.root / "data" / "zhiji.db"
-        self.state = Path(state) / "zhiji-versions.json"
-        self.side = side
 
     @contextmanager
     def database(self, write=False):
@@ -256,25 +216,10 @@ class ZhijiStore:
             if db is not None:
                 db.close()
 
-    def _base(self):
-        if self.side != "desktop" or not self.state.is_file():
-            return {}
-        require(
-            self.state.resolve() == self.state.absolute()
-            and self.state.stat().st_size < 8 * 1024 * 1024
-        )
-        base = json.loads(self.state.read_bytes())
-        require(
-            isinstance(base, dict)
-            and all(re.fullmatch("[0-9a-f]{64}", s) for pair in base.items() for s in pair)
-        )
-        return base
-
     def preview(self):
         try:
             with self.database() as db:
                 summary, _, _ = _catalog(db)
-                summary["base"] = self._base()
                 return summary
         except Issue as e:
             return {"issue": str(e)}
@@ -286,48 +231,41 @@ class ZhijiStore:
             selected = set(groups)
             return pack({k: v for k, v in rows.items() if str(bucket(k)) in selected})
 
-    def export(self, stamp, keys, *, review=False):
+    def export(self, stamp, keys):
         with self.database() as db:
-            summary, _, _ = _catalog(db)
+            summary, _, excluded = _catalog(db)
             require(stamp == summary["stamp"], CHANGED)
             result = {}
             size = 0
             for key in keys:
-                kind = kind_of(key)
                 row = db.execute(
                     "SELECT body,rev,origin,deleted FROM replica WHERE k=?", (key,)
                 ).fetchone()
                 require(row, CHANGED)
                 validate(key, row)
-                if review:
-                    require(kind in EDITABLE)
-                    result[key] = "已移除" if row[3] else _summary(key, json.loads(row[0]))[:5000]
-                else:
-                    size += len(row[0].encode())
-                    require(size <= LIMIT, LARGE)
-                    result[key] = row
-            return result if review else pack(result)
+                if excluded and not row[3]:
+                    if kind_of(key) in ("message", "thread"):
+                        require(key.split(":", 2)[1] not in excluded)
+                    require(
+                        not any(r["tid"] in excluded for r in json.loads(row[0]).get("refs", []))
+                    )
+                size += len(row[0].encode())
+                require(size <= LIMIT, LARGE)
+                result[key] = row
+            return pack(result)
 
-    def merge(self, stamp, packet, expected, remove):
+    def replace(self, stamp, packet, expected, remove, groups):
+        """Change only this replica. A failed digest check rolls back the whole operation."""
         rows = unpack(packet)
         require(set(rows) == set(expected) and not set(rows).intersection(remove))
+        require(len(set(remove)) == len(remove))
         with self.database(write=True) as db:
             summary, current, _ = _catalog(db)
-            require(stamp == summary["stamp"], CHANGED)
+            require(stamp == summary["stamp"] and set(remove) <= current.keys(), CHANGED)
             for key, row in rows.items():
                 require(validate(key, row) == expected[key], CHANGED)
             seq = db.execute("SELECT coalesce(max(seq),0) FROM replica").fetchone()[0]
-            rev = max(
-                time.time_ns() // 1000,
-                db.execute("SELECT coalesce(max(rev),0)+1 FROM replica").fetchone()[0],
-            )
-            for key in remove:
-                require(
-                    kind_of(key) in {"thread", "message", "insight", "memory", "question", "report"}
-                )
-                require(key not in current or not current[key][3])
-                rows[key] = ["{}", rev, self.side, 1]
-                rev += 1
+            db.executemany("DELETE FROM replica WHERE k=?", [(key,) for key in remove])
             for key, (body, revision, origin, deleted) in rows.items():
                 seq += 1
                 db.execute(
@@ -337,48 +275,31 @@ class ZhijiStore:
                     deleted=excluded.deleted,seq=excluded.seq""",
                     (key, kind_of(key), body, revision, origin, deleted, seq),
                 )
-        return len(rows)
-
-    def mark(self, stamp):
-        require(self.side == "desktop")
-        with self.database() as db:
-            summary, _, edits = _catalog(db)
-            require(stamp == summary["stamp"], CHANGED)
-            fd, p = tempfile.mkstemp(dir=self.state.parent, prefix="zhiji-", suffix=".tmp")
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(encode(edits))
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(p, self.state)
-            finally:
-                Path(p).unlink(missing_ok=True)
-        return True
-
-
-def _local():
-    return ZhijiStore(ZHIJI_HOME, c.STATE, c.SIDE)
+            # Zhiji watches max(seq), including a separate maximum for its search index.
+            # Even removing a non-final row must invalidate the running app's cached view.
+            if remove:
+                db.execute(
+                    """UPDATE replica SET seq=? WHERE k=(
+                    SELECT k FROM replica ORDER BY kind IN ('thread','message','identity') DESC,
+                    seq DESC LIMIT 1)""",
+                    (seq + 1,),
+                )
+            final, _, _ = _catalog(db)
+            require(final["groups"] == groups, "覆盖核对失败，已回滚本次写入。")
+        return len(rows) + len(remove)
 
 
 def zhiji_preview():
-    return _local().preview()
+    return ZhijiStore(ZHIJI_HOME).preview()
 
 
 def zhiji_index(stamp, groups):
-    return _local().index(stamp, groups)
-
-
-def zhiji_details(stamp, keys):
-    return _local().export(stamp, keys, review=True)
+    return ZhijiStore(ZHIJI_HOME).index(stamp, groups)
 
 
 def zhiji_export(stamp, keys):
-    return _local().export(stamp, keys)
+    return ZhijiStore(ZHIJI_HOME).export(stamp, keys)
 
 
-def zhiji_merge(stamp, packet, expected, remove):
-    return _local().merge(stamp, packet, expected, remove)
-
-
-def zhiji_mark(stamp):
-    return _local().mark(stamp)
+def zhiji_replace(stamp, packet, expected, remove, groups):
+    return ZhijiStore(ZHIJI_HOME).replace(stamp, packet, expected, remove, groups)

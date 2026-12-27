@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit, QTreeWidget
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTreeWidget
 from test_refresh import snapshot
 
 import zhiji_ui as ui
@@ -17,14 +17,15 @@ from folder_ui import Scopes
 from main import Window
 
 
-def plan(**changes):
+def plan(**values):
+    changes = values.get("changes", {"thread:t": {"desktop": ["x", 0], "laptop": None}})
     return {
         "route": "test",
-        "pending": {"desktop": 0, "laptop": 0},
-        "counts": {},
-        "conflicts": {},
+        "changes": changes,
+        "views": {side: {"groups": {"a": "b"}} for side in ui.SIDES},
+        "directions": {side: ui.zj.breakdown(changes, side) for side in ui.SIDES},
         "issues": {},
-        **changes,
+        **values,
     }
 
 
@@ -34,7 +35,9 @@ class ZhijiUI(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        self.zj = self.enterContext(patch.object(ui, "zj"))
+        self.zj = ui.zj
+        self.enterContext(patch.object(self.zj, "preview"))
+        self.enterContext(patch.object(self.zj, "apply"))
         self.session = SimpleNamespace(route="test", nodes=dict.fromkeys(ui.SIDES))
         self.enterContext(patch("cx_dialog.Session", return_value=nullcontext(self.session)))
 
@@ -50,81 +53,54 @@ class ZhijiUI(unittest.TestCase):
 
     def finish(self):
         d = self.dialog
-        self.assertFalse(d.go.isEnabled())
+        self.assertFalse(any(b.isEnabled() for b in d.buttons.values()))
         self.assertFalse(d.check.isEnabled())
         self.assertTrue(d.work.wait(3000))
         self.app.processEvents()
         self.assertIsNone(d.work)
 
-    def test_preview_only_until_sync(self):
-        data = plan(pending={"desktop": 2, "laptop": 0}, counts={"对话": 2})
+    def test_preview_and_cancel_do_not_write(self):
+        data = plan()
         d = self.open_dialog(data)
-        self.assertIn("待接收 2", d.cards["desktop"].text())
-        self.assertIn("2", d.counters["对话"].text())
-        self.assertTrue(d.review.isHidden())
+        self.assertEqual(d.stats["desktop"][0].text(), "1 段")
+        self.assertEqual(d.stats["laptop"][-1].text(), "1 项")
         d.check.click()
         self.finish()
+        with patch.object(ui, "confirm_overwrite", return_value=False) as confirm:
+            d.buttons["laptop"].click()
+            confirm.assert_called_once_with(d, "laptop", data)
         self.zj.apply.assert_not_called()
-        self.zj.details.assert_not_called()
-        self.zj.apply.return_value = plan(completed=2)
-        d.go.click()
-        d.go.click()
-        self.finish()
-        self.zj.apply.assert_called_once_with(self.session, data, {})
-        self.assertIn("已合并 2", d.status.text())
-        self.assertFalse(d.go.isEnabled())
-
-    def test_conflicts_only_require_review_then_explicit_sync(self):
-        conflicts = {"a": "回答", "b": "记忆"}
-        data = plan(conflicts=conflicts)
-        d = self.open_dialog(data)
-        self.zj.details.assert_not_called()
-        self.assertTrue(d.review.isVisible())
-        self.assertFalse(d.go.isEnabled())
-        private = "<b>synthetic</b>"
-        self.zj.details.return_value = {s: dict.fromkeys(conflicts, private) for s in ui.SIDES}
-        states = []
-
-        def review(dialog):
-            states.append([t.toPlainText() for t in dialog.findChildren(QPlainTextEdit)])
-            states.append(dialog.choices())
-            dialog.groups["a"].button(0).click()
-            states.append(dialog.accept_btn.isEnabled())
-            dialog.groups["b"].button(1).click()
-            return dialog.accept_btn.isEnabled()
-
-        with patch.object(ui.ReviewDialog, "exec", return_value=False):
-            d.review.click()
+        self.zj.apply.return_value = plan(changes={}, completed="desktop")
+        with patch.object(ui, "confirm_overwrite", return_value=True):
+            d.buttons["desktop"].click()
+            d.buttons["laptop"].click()
             self.finish()
-        self.assertFalse(d.go.isEnabled())
-        self.zj.details.assert_called_once_with(self.session, data)
-        with patch.object(ui.ReviewDialog, "exec", review):
-            d.review.click()
-            self.finish()
-        self.assertEqual(states, [[private] * 4, {}, False])
-        self.assertTrue(all(private not in t.text() for t in d.findChildren(QLabel)))
-        self.zj.apply.assert_not_called()
-        self.zj.apply.return_value = plan(completed=2)
-        d.go.click()
-        self.finish()
-        self.zj.apply.assert_called_once_with(self.session, data, {"a": "desktop", "b": "laptop"})
+        self.zj.apply.assert_called_once_with(self.session, data, "desktop")
+        self.assertIn("台式机 → 笔记本", d.status.text())
+        self.assertFalse(any(b.isEnabled() for b in d.buttons.values()))
 
-    def test_issue_and_error_disable_writes_until_rechecked(self):
-        d = self.open_dialog(plan(issues={"laptop": "未连接"}, pending={"desktop": 1}))
-        self.assertIn("未连接", d.cards["laptop"].text())
-        self.assertFalse(d.go.isEnabled())
-        self.zj.preview.return_value = plan(pending={"desktop": 0, "laptop": 1})
+    def test_confirmation_names_target_and_defaults_to_cancel(self):
+        dialog = ui.OverwriteDialog(None, "laptop", plan()["directions"]["laptop"], True)
+        self.addCleanup(dialog.close)
+        self.assertTrue(any("清空" in x.text() for x in dialog.findChildren(QLabel)))
+        buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
+        self.assertTrue(buttons["取消"].isDefault())
+        self.assertFalse(buttons["确认覆盖台式机"].autoDefault())
+
+    def test_issue_and_error_require_a_new_preview(self):
+        d = self.open_dialog(plan(issues={"laptop": "未连接"}))
+        self.assertIn("未连接", d.status.text())
+        self.assertFalse(any(b.isEnabled() for b in d.buttons.values()))
+        self.zj.preview.return_value = plan()
         d.check.click()
         self.finish()
         self.zj.apply.side_effect = RuntimeError("重新检查")
-        d.go.click()
-        self.finish()
+        with patch.object(ui, "confirm_overwrite", return_value=True):
+            d.buttons["laptop"].click()
+            self.finish()
         self.assertIsNone(d.plan)
-        self.assertFalse(d.go.isEnabled())
+        self.assertFalse(any(b.isEnabled() for b in d.buttons.values()))
         self.assertTrue(d.check.isEnabled())
-        d.check.click()
-        self.finish()
-        self.assertTrue(d.go.isEnabled())
 
     def test_separate_entry_and_read_only_folder_row(self):
         self.enterContext(patch("main.read_prefs", return_value={"last": ""}))

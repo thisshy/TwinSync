@@ -1,4 +1,4 @@
-"""Offline tests for the dedicated record merge. All roots and history are temporary."""
+"""Offline tests for the one-way Zhiji mirror. All roots and history are temporary."""
 
 import json
 import sqlite3
@@ -22,7 +22,7 @@ class Node:
     def __init__(self, root, side):
         self.state = root / "state"
         self.state.mkdir(parents=True)
-        self.access = store.ZhijiStore(root, self.state, side)
+        self.access = store.ZhijiStore(root)
         self.path = self.access.path
         self.path.parent.mkdir()
         self.side = side
@@ -42,9 +42,6 @@ class Node:
     def zhiji_preview(self):
         return self.access.preview()
 
-    def zhiji_details(self, stamp, keys):
-        return self.access.export(stamp, keys, review=True)
-
     def zhiji_index(self, *args):
         return self.access.index(*args)
 
@@ -52,11 +49,8 @@ class Node:
         self.exports += keys
         return self.access.export(stamp, keys)
 
-    def zhiji_merge(self, *args):
-        return self.access.merge(*args)
-
-    def zhiji_mark(self, stamp):
-        return self.access.mark(stamp)
+    def zhiji_replace(self, *args):
+        return self.access.replace(*args)
 
     def add(self, key, data, rev=1, deleted=0, origin=None):
         raw = store.encode(data).decode()
@@ -98,37 +92,55 @@ class ZhijiManual(unittest.TestCase):
         self.enterContext(patch.object(core, "STATE", self.d.state))
         self.enterContext(patch.object(core, "SIDE", "desktop"))
 
-    def test_preview_reads_only_metadata_and_sync_goes_both_ways(self):
-        self.d.add("message:t:1", message("t", "1", "D_PRIVATE"))
-        self.l.add("answer:question:01", question("L_PRIVATE"))
-        self.l.add("insight:i", {"id": "insight:i", "refs": [], "ts": 5, "title": "L_SENSITIVE"})
-        self.l.add("preference:main", {"time": "09:10", "notify": True})
-        before = [x.path.read_bytes() for x in (self.d, self.l)]
-        plan = sync.preview(self.s)
-        self.assertEqual(plan["pending"], {"laptop": 1, "desktop": 3})
-        self.assertEqual(plan["counts"]["回答与反馈"], 1)
-        for value in ("PRIVATE", "SENSITIVE", "UNCLASSIFIED", "LOCAL_ONLY", "LOCAL_SESSION"):
-            self.assertNotIn(value, json.dumps(plan))
-        self.assertFalse(self.d.exports or self.l.exports)
-        self.assertEqual(before, [x.path.read_bytes() for x in (self.d, self.l)])
-        self.assertFalse(list(self.d.state.iterdir()))
-        result = sync.apply(self.s, plan)
-        self.assertEqual(result["completed"], 4)
-        self.assertEqual(self.d.read(), self.l.read())
-        self.assertFalse(any(result["pending"].values()))
-        self.assertNotIn("PRIVATE", str(self.notes))
-        for file in self.d.state.iterdir():
-            self.assertNotIn(b"PRIVATE", file.read_bytes())
-        for node in (self.d, self.l):
-            with closing(sqlite3.connect(node.path)) as db:
-                self.assertEqual(db.execute("SELECT count(*) FROM sessions").fetchone()[0], 1)
-                self.assertEqual(
-                    db.execute("SELECT count(distinct seq) FROM replica").fetchone()[0], 4
-                )
-        with self.assertRaises(ValueError):
-            sync.apply(self.s, result)
+    def test_each_direction_takes_the_source_even_when_older(self):
+        for source, target in [(self.l, self.d), (self.d, self.l)]:
+            with self.subTest(source=source.side):
+                target.add("memory:target", {"id": "memory:target", "title": "REMOVE_ME"})
+                target.add("answer:question:01", question("OTHER"), rev=55)
+                source.add("answer:question:01", question(source.side), rev=2)
+                k = "message:s:" + source.side
+                source.add(k, message("s", source.side, "PRIVATE"))
+                before = [x.path.read_bytes() for x in (source, target)]
+                plan = sync.preview(self.s)
+                self.assertEqual(before, [x.path.read_bytes() for x in (source, target)])
+                summary = plan["directions"][source.side]
+                self.assertEqual(summary["totals"], [1, 1, 1])
+                self.assertEqual(summary["counts"]["消息"], [1, 0, 0])
+                self.assertNotIn("PRIVATE", json.dumps(plan))
+                self.assertNotIn("REMOVE_ME", json.dumps(plan))
+                for node in (source, target):
+                    node.exports.clear()
+                result = sync.apply(self.s, plan, source.side)
+                self.assertEqual(result["completed"], source.side)
+                self.assertFalse(result["changes"])
+                self.assertEqual(source.path.read_bytes(), before[0])
+                self.assertEqual(source.read(), target.read())
+                self.assertNotIn("memory:target", target.read())
+                self.assertEqual(source.read()["answer:question:01"]["text"], source.side)
+                self.assertEqual(target.exports, [])
+                self.assertEqual(set(source.exports), {k, "answer:question:01"})
+                self.assertNotIn("PRIVATE", str(self.notes))
+                with closing(sqlite3.connect(target.path)) as db:
+                    self.assertEqual(
+                        db.execute("SELECT v FROM settings").fetchone(), ("LOCAL_ONLY",)
+                    )
+                    self.assertEqual(
+                        db.execute("SELECT id FROM sessions").fetchone(), ("LOCAL_SESSION",)
+                    )
+                    self.assertEqual(
+                        db.execute("SELECT title FROM local_threads").fetchone(), ("UNCLASSIFIED",)
+                    )
+                with self.assertRaises(ValueError):
+                    sync.apply(self.s, result, source.side)
 
-    def test_offline_and_missing_database_never_create_data(self):
+    def test_empty_source_offline_and_no_implicit_direction(self):
+        self.d.add("message:t:a", message("t", "a", "old"))
+        plan = sync.preview(self.s)
+        self.assertEqual(plan["directions"]["laptop"]["totals"], [0, 0, 1])
+        for side in (None, "", "other", {}):
+            with self.assertRaises(ValueError):
+                sync.apply(self.s, plan, side)
+        self.assertEqual(len(self.d.read()), 1)
         self.s.nodes.pop("laptop")
         self.assertIn("laptop", sync.preview(self.s)["issues"])
         self.s.nodes["laptop"] = self.l
@@ -137,89 +149,81 @@ class ZhijiManual(unittest.TestCase):
         self.assertIn("laptop", plan["issues"])
         self.assertFalse(self.l.path.exists())
         with self.assertRaises(ValueError):
-            sync.apply(self.s, plan)
+            sync.apply(self.s, plan, "laptop")
 
-    def test_single_edit_then_concurrent_feedback_needs_explicit_review(self):
-        key = "answer:question:01"
-        self.d.add(key, question("共同版本"))
-        sync.apply(self.s, sync.preview(self.s))
-        self.l.add(key, question("只改了一端"), rev=5)
-        plan = sync.preview(self.s)
-        self.assertFalse(plan["conflicts"])
-        sync.apply(self.s, plan)
-        self.d.add(key, question("左"), rev=7)
-        self.l.add(key, question("右"), rev=9)
-        before = self.d.read(), self.l.read()
-        plan = sync.preview(self.s)
-        self.assertEqual(set(plan["conflicts"]), {key})
-        self.assertFalse(any(plan["pending"].values()))
-        self.assertEqual(sync.details(self.s, plan)["desktop"][key], "左")
-        for choices in (None, {key: "wrong"}, {key: "laptop", "extra": "desktop"}):
+    def test_concurrent_changes_reject_stale_plan_on_both_sides(self):
+        for n in (self.l, self.d):
+            plan = sync.preview(self.s)
+            n.add("answer:question:01", question(n.side))
+            previous = self.d.read()
             with self.assertRaises(ValueError):
-                sync.apply(self.s, plan, choices)
-        self.assertEqual(before, (self.d.read(), self.l.read()))
-        sync.apply(self.s, plan, {key: "desktop"})
-        self.assertEqual(self.l.read()[key]["text"], "左")
-
-    def test_concurrent_changes_reject_stale_plan(self):
-        self.l.add("message:a:1", message("a", "1", "first"))
-        plan = sync.preview(self.s)
-        self.d.add("message:a:2", message("a", "2", "second"))
-        with self.assertRaisesRegex(ValueError, "重新检查"):
-            sync.apply(self.s, plan)
+                sync.apply(self.s, plan, "laptop")
+            self.assertEqual(self.d.read(), previous)
         self.assertFalse(self.l.exports)
-        self.assertEqual(len(self.d.read()), 1)
         with self.assertRaisesRegex(ValueError, "重新检查"):
-            self.d.zhiji_merge(plan["views"]["desktop"]["stamp"], store.pack({}), {}, [])
+            self.d.zhiji_replace(plan["views"]["desktop"]["stamp"], store.pack({}), {}, [], {})
 
-    def test_rollback_malformed_packet_and_unknown_kind(self):
-        v = self.l.zhiji_preview()
-        row = [store.encode(question("test")).decode(), 1, "laptop", 0]
+    def test_rollback_removals_and_writes_on_incomplete_snapshot(self):
+        self.d.add("preference:main", {"time": "09:00"})
+        v = self.d.zhiji_preview()
         key = "answer:question:01"
-        with self.assertRaises(ValueError):
-            self.l.zhiji_merge(v["stamp"], store.pack({key: row}), {key: ["different"]}, [])
-        self.assertEqual(self.l.read(), {})
+        row = [store.encode(question("test")).decode(), 1, "laptop", 0]
+        previous = self.d.read()
+        for expected in (["bad"], store.validate(key, row)):
+            with self.assertRaises(ValueError):
+                self.d.zhiji_replace(
+                    v["stamp"], store.pack({key: row}), {key: expected}, ["preference:main"], {}
+                )
+            self.assertEqual(previous, self.d.read())
         for bad in ("settings:1", "../local:1", "sessions:123"):
             with self.assertRaises(ValueError):
-                self.l.zhiji_merge(v["stamp"], store.pack({bad: row}), {bad: []}, [])
+                self.d.zhiji_replace(v["stamp"], store.pack({bad: row}), {bad: []}, [], {})
         self.l.add("sessions:illegal", {})
         self.assertIn("laptop", sync.preview(self.s)["issues"])
 
-    def test_excluded_identity_does_not_send_newly_authored_content(self):
+    def test_hidden_source_content_is_never_exported(self):
         self.d.add("identity:t", {"owner": "other"})
-        self.l.add("message:t:new", message("t", "new", "NOT_MINE"))
-        self.l.add("thread:t", {"id": "t", "title": "NOT_MINE", "updated": 1})
-        self.l.add("insight:x", dict(id="insight:x", ts=1, refs=[{"tid": "t"}], title="NOT_MINE"))
-        result = sync.apply(self.s, sync.preview(self.s))
-        self.assertEqual(self.l.exports, [])
-        self.assertNotIn("NOT_MINE", str(self.d.read()))
-        self.assertIsNone(self.l.read()["message:t:new"])
-        self.assertFalse(any(result["pending"].values()))
+        self.d.add("message:t:new", message("t", "new", "NOT_MINE"))
+        with self.assertRaises(ValueError):
+            sync.apply(self.s, sync.preview(self.s), "desktop")
+        self.assertFalse(self.l.read())
 
-    def test_interrupted_delivery_is_resumable(self):
-        self.d.add("message:d:0", message("d", "0", "D"))
-        self.l.add("message:l:0", message("l", "0", "L"))
+    def test_connection_failure_before_commit_is_resumable(self):
+        self.d.add("message:t:d", message("t", "d", "D"))
+        self.l.add("message:t:l", message("t", "l", "L"))
+        before = self.d.read(), self.l.read()
         plan = sync.preview(self.s)
-        with patch.object(self.l, "zhiji_merge", side_effect=ConnectionError("断开")):
+        with patch.object(self.l, "zhiji_replace", side_effect=ConnectionError("断开")):
             with self.assertRaises(ConnectionError):
-                sync.apply(self.s, plan)
-        self.assertFalse(self.d.access.state.exists())
-        current = sync.preview(self.s)
-        self.assertEqual(current["pending"], {"laptop": 1, "desktop": 0})
-        sync.apply(self.s, current)
+                sync.apply(self.s, plan, "desktop")
+        self.assertEqual(before, (self.d.read(), self.l.read()))
+        sync.apply(self.s, plan, "desktop")
+        self.assertEqual(self.l.read(), self.d.read())
+
+    def test_removal_only_advances_live_reader_revision(self):
+        self.d.add("message:x:2", message("x", "2", "remove"))
+        for node in (self.d, self.l):
+            node.add("message:x:3", message("x", "3", "keep"))
+        reader = self.enterContext(closing(sqlite3.connect(self.d.path)))
+        reader.execute("PRAGMA journal_mode=WAL")
+        sync.apply(self.s, sync.preview(self.s), "laptop")
+        self.assertGreater(reader.execute("SELECT max(seq) FROM replica").fetchone()[0], 2)
         self.assertEqual(self.d.read(), self.l.read())
 
-    def test_wal_live_read_old_archive_and_tombstone(self):
-        reader = self.enterContext(closing(sqlite3.connect(self.l.path)))
-        reader.execute("PRAGMA journal_mode=WAL")
-        self.d.add("thread:t", {"id": "t", "title": "新", "updated": 13, "archived": True}, rev=2)
-        self.l.add("thread:t", {"id": "t", "title": "旧", "updated": 12, "archived": False}, rev=6)
-        self.d.add("message:x:2", message("x", "2", "old"), rev=4)
-        self.l.add("message:x:2", {}, rev=10, deleted=1)
-        sync.apply(self.s, sync.preview(self.s))
-        self.assertTrue(self.l.read()["thread:t"]["archived"])
-        self.assertIsNone(self.d.read()["message:x:2"])
-        self.assertEqual(reader.execute("SELECT count(*) FROM replica").fetchone()[0], 2)
+    def test_tombstones_and_zhiji_discussions_journeys_letters(self):
+        self.d.add("message:x:2", message("x", "2", "old"), rev=40)
+        self.l.add("message:x:2", {}, rev=2, deleted=1)
+        self.l.add("memory:gone", {}, rev=2, deleted=1)
+        for k in ("feedback:journey:event", "feedback:letter:date"):
+            self.l.add(k, {"id": k, "refs": []})
+        for k in ("feedback:pin:question:q", "feedback:read:feedback:letter:date"):
+            self.l.add(k, {"refs": []})
+        self.l.add("feedback:talk:round", {"id": "talk:round", "text": "hello"})
+        plan = sync.preview(self.s)
+        self.assertEqual(plan["directions"]["laptop"]["totals"], [5, 0, 1])
+        self.assertEqual(plan["directions"]["laptop"]["markers"], 1)
+        sync.apply(self.s, plan, "laptop")
+        self.assertEqual(self.l.read(), self.d.read())
 
     def test_no_duplicate_writes_on_same_content_and_different_clocks(self):
         msg = message("x", "1", "same")
@@ -229,7 +233,7 @@ class ZhijiManual(unittest.TestCase):
         self.assertEqual(self.d.exports + self.l.exports, [])
 
     def test_paths_and_worker_methods_are_fixed(self):
-        for name in ("preview", "export", "index", "details", "merge", "mark"):
+        for name in ("preview", "export", "index", "replace"):
             self.assertIn("zhiji_" + name, worker.OPS)
         for path in (
             folder_roots.ZHIJI_HOME,

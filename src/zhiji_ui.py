@@ -1,97 +1,92 @@
-"""Manual Zhiji preview. Only an explicit conflict review requests private text."""
+"""The direction is chosen explicitly for every manual Zhiji transfer."""
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (
-    QButtonGroup,
-    QDialog,
-    QFrame,
-    QHBoxLayout,
-    QPlainTextEdit,
-    QRadioButton,
-    QScrollArea,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtWidgets import QDialog, QGridLayout, QHBoxLayout, QVBoxLayout
 
 import zhiji_sync as zj
-from appearance import button, label, mark, panel, recolor_buttons
+from appearance import button, label, mark, panel, recolor_buttons, tone
 from cx_dialog import Work
 from motion import FlowBar, dissolve
 from sync import LABEL
-
-SIDES = ("desktop", "laptop")
-CATEGORIES = ("对话", "洞察与回顾", "回答与反馈", "记忆与归属", "偏好设置")
+from zhiji_store import SIDES
 
 
-class ReviewDialog(QDialog):
-    def __init__(self, parent, conflicts, details):
+class OverwriteDialog(QDialog):
+    def __init__(self, parent, source, summary, empty_source):
         super().__init__(parent)
-        self.setWindowTitle("知己  ·  核对冲突")
-        self.resize(720, min(580, 145 + 225 * len(conflicts)))
-        self.groups = {}
+        target = LABEL[zj.PEER[source]]
+        self.setWindowTitle("知己 · 确认单向同步")
+        self.setMinimumWidth(442)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.addWidget(label("两端都修改了同一项，请逐项选择要保留的版本。", "strong"))
-        area = QScrollArea()
-        area.setWidgetResizable(True)
-        area.setFrameShape(QFrame.NoFrame)
-        body = QWidget()
-        rows = QVBoxLayout(body)
-        rows.setContentsMargins(0, 6, 8, 6)
-        for i, (key, kind) in enumerate(conflicts.items(), 1):
-            card, stack = panel("card", 12, 6)
-            rows.addWidget(card)
-            stack.addWidget(label(f"{i}   {kind}", "strong"))
-            versions = QHBoxLayout()
-            stack.addLayout(versions)
-            group = QButtonGroup(self)
-            self.groups[key] = group
-            for idx, side in enumerate(SIDES):
-                col = QVBoxLayout()
-                versions.addLayout(col, 1)
-                pick = QRadioButton("保留" + LABEL[side] + "版本")
-                group.addButton(pick, idx)
-                col.addWidget(pick)
-                text = QPlainTextEdit()
-                text.setReadOnly(True)
-                text.setMinimumHeight(130)
-                text.setPlainText(details[side][key])
-                col.addWidget(text)
-            group.idToggled.connect(self.update_button)
-        area.setWidget(body)
-        layout.addWidget(area, 1)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(12)
+        layout.addWidget(label(zj.DIRECTION[source], "h"))
+        layout.addWidget(label(f"以{LABEL[source]}为准，以下变化只发生在{target}。", "sub"))
+        frame, body = panel("panel", 14, 8)
+        table = QGridLayout()
+        table.setHorizontalSpacing(24)
+        table.setVerticalSpacing(9)
+        table.setColumnStretch(0, 1)
+        body.addLayout(table)
+        layout.addWidget(frame)
+        for col, title in enumerate(("知己数据", "新增", "改写", "移除")):
+            table.addWidget(label(title, "small"), 0, col, Qt.AlignRight if col else Qt.AlignLeft)
+        row = 1
+        for name, values in summary["counts"].items():
+            if not any(values):
+                continue
+            table.addWidget(label(name), row, 0)
+            for col, count in enumerate(values, 1):
+                cell = label(str(count) if count else "—", "strong" if count else "small")
+                if col == 3 and count:
+                    cell.setStyleSheet(f"color:#{tone(5)[0]}")
+                table.addWidget(cell, row, col, Qt.AlignRight)
+            row += 1
+        if summary["markers"]:
+            body.addWidget(label(f"另有 {summary['markers']} 项删除标记需对齐。", "small"))
+        _, changed, removed = summary["totals"]
+        if changed or removed:
+            warning = f"{target}将改写 {changed} 项、移除 {removed} 项，无法撤销。"
+            if empty_source:
+                warning = "来源没有记录，目标端的知己记录将全部清空，无法撤销。"
+            notice = label(warning)
+            notice.setWordWrap(True)
+            color, bg = tone(5)
+            notice.setStyleSheet(f"color:#{color};background:#{bg};padding:10px;border-radius:8px")
+            layout.addWidget(notice)
+        layout.addWidget(label("不改动 Codex 原始聊天、手机授权和本机设置。", "small"))
         actions = QHBoxLayout()
-        actions.addWidget(label("返回后点击「同步知己」才会写入。", "small"))
         actions.addStretch()
         cancel = button("取消")
         cancel.clicked.connect(self.reject)
+        cancel.setDefault(True)
         actions.addWidget(cancel)
-        self.accept_btn = button("确认选择", "check", "primary")
-        self.accept_btn.setEnabled(False)
-        self.accept_btn.clicked.connect(self.accept)
-        actions.addWidget(self.accept_btn)
+        confirm = button("确认覆盖" + target, "", "primary")
+        confirm.setAutoDefault(False)
+        confirm.clicked.connect(self.accept)
+        actions.addWidget(confirm)
         layout.addLayout(actions)
+        cancel.setFocus()
         recolor_buttons(self)
 
-    def update_button(self):
-        self.accept_btn.setEnabled(all(group.checkedId() >= 0 for group in self.groups.values()))
 
-    def choices(self):
-        return {
-            key: SIDES[group.checkedId()]
-            for key, group in self.groups.items()
-            if group.checkedId() >= 0
-        }
+def confirm_overwrite(parent, source, plan):
+    dialog = OverwriteDialog(
+        parent, source, plan["directions"][source], not plan["views"][source]["groups"]
+    )
+    try:
+        return dialog.exec() == QDialog.Accepted
+    finally:
+        dialog.deleteLater()
 
 
 class ZhijiDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle("TwinSync  ·  知己同步")
-        self.setMinimumWidth(510)
-        self.resize(588, 400)
+        self.setMinimumWidth(552)
+        self.resize(604, 416)
         self.work = self.plan = None
-        self.choices = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(14)
@@ -99,38 +94,43 @@ class ZhijiDialog(QDialog):
         head.addWidget(mark("chat", 2, 40, 22))
         heading = QVBoxLayout()
         heading.setSpacing(2)
-        heading.addWidget(label("知己同步", "h"))
-        heading.addWidget(label("手动合并两端记录，无需退出知己", "small"))
+        heading.addWidget(label("知己单向同步", "h"))
+        heading.addWidget(label("选最近使用的电脑作为来源，另一台按它更新。", "small"))
         head.addLayout(heading, 1)
         self.route = label("检查连接中", "route")
         head.addWidget(self.route)
         layout.addLayout(head)
 
-        devices = QHBoxLayout()
-        devices.setSpacing(12)
-        self.cards = {}
-        for side in SIDES:
-            card, body = panel("card", 14, 7)
-            line = QHBoxLayout()
-            line.addWidget(mark(side, int(side == "laptop"), 28, 17))
-            line.addWidget(label(LABEL[side], "strong"), 1)
-            body.addLayout(line)
-            status = label("", "sub")
-            status.setWordWrap(True)
-            body.addWidget(status)
-            self.cards[side] = status
-            devices.addWidget(card, 1)
-        layout.addLayout(devices, 1)
-        categories, row = panel("panel", 12, 10, False)
-        self.counters = {}
-        for name in CATEGORIES:
-            col = QVBoxLayout()
-            col.setSpacing(4)
-            col.addWidget(label(name, "small"), 0, Qt.AlignHCenter)
-            self.counters[name] = label("—", "strong")
-            col.addWidget(self.counters[name], 0, Qt.AlignHCenter)
-            row.addLayout(col, 1)
-        layout.addWidget(categories)
+        self.stats = {}
+        self.buttons = {}
+        cards = QHBoxLayout()
+        cards.setSpacing(12)
+        for source in ("laptop", "desktop"):
+            card, body = panel("card", 16, 9)
+            head = QHBoxLayout()
+            head.addWidget(mark(source, int(source == "laptop"), 28, 17))
+            head.addWidget(label(zj.DIRECTION[source], "strong"), 1)
+            body.addLayout(head)
+            body.addSpacing(2)
+            cells = []
+            for title in ("新增对话", "补入消息", "其他新增", "改写已有记录", "移除目标端记录"):
+                line = QHBoxLayout()
+                line.addWidget(label(title, "sub"), 1)
+                cell = label("—", "strong")
+                line.addWidget(cell)
+                cells.append(cell)
+                body.addLayout(line)
+            self.stats[source] = cells
+            body.addStretch()
+            body.addSpacing(3)
+            go = button("以" + LABEL[source] + "为准", "", "primary")
+            go.setAutoDefault(False)
+            go.clicked.connect(lambda _=False, side=source: self.apply(side))
+            go.setEnabled(False)
+            self.buttons[source] = go
+            body.addWidget(go)
+            cards.addWidget(card, 1)
+        layout.addLayout(cards, 1)
         self.bar = FlowBar()
         self.bar.setRange(0, 0)
         self.bar.setFixedHeight(4)
@@ -139,24 +139,16 @@ class ZhijiDialog(QDialog):
         self.status = label("", "strong")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        note = label("自动扫描、一键同步和切换设备都不会同步知己。", "small")
-        note.setWordWrap(True)
-        layout.addWidget(note)
         actions = QHBoxLayout()
         self.check = button("重新检查", "scan")
         self.check.clicked.connect(self.preview)
         self.dismiss = button("关闭")
         self.dismiss.clicked.connect(self.reject)
-        self.review = button("核对冲突", "alert")
-        self.review.clicked.connect(self.compare)
-        self.review.hide()
-        self.go = button("同步知己", "sync", "primary")
-        self.go.clicked.connect(self.apply)
-        self.go.setEnabled(False)
-        for control in (self.check, self.dismiss, self.review, self.go):
-            control.setAutoDefault(False)
-            actions.addWidget(control)
-        actions.insertStretch(1)
+        actions.addWidget(self.check)
+        actions.addStretch()
+        actions.addWidget(self.dismiss)
+        self.dismiss.setDefault(True)
+        self.check.setAutoDefault(False)
         layout.addLayout(actions)
         recolor_buttons(self)
 
@@ -165,32 +157,24 @@ class ZhijiDialog(QDialog):
         if not event.spontaneous():
             self.preview()
 
-    def reset(self, message):
-        self.plan = None
-        self.choices = {}
-        self.review.hide()
-        self.go.setEnabled(False)
-        for card in self.cards.values():
-            card.setText(message)
-        for counter in self.counters.values():
-            counter.setText("—")
-
     def preview(self):
         if not self.work:
-            self.reset("正在检查…")
+            self.plan = None
+            for cells in self.stats.values():
+                for cell in cells:
+                    cell.setText("—")
+                    cell.setStyleSheet("")
             self.run(zj.preview)
 
-    def compare(self):
-        if not self.work and self.plan and self.review.isEnabled():
-            self.run(lambda session, _: zj.details(session, self.plan), compare=True)
+    def apply(self, source):
+        plan = self.plan
+        if self.work or not plan or not self.buttons[source].isEnabled():
+            return
+        if confirm_overwrite(self, source, plan):
+            self.run(lambda session, _: zj.apply(session, plan, source))
 
-    def apply(self):
-        if not self.work and self.plan and self.go.isEnabled():
-            self.run(lambda session, _: zj.apply(session, self.plan, self.choices))
-
-    def run(self, action, compare=False):
-        self.comparing = compare
-        for control in (self.check, self.dismiss, self.review, self.go):
+    def run(self, action):
+        for control in (self.check, self.dismiss, *self.buttons.values()):
             control.setEnabled(False)
         self.bar.show()
         self.route.setText("检查连接中")
@@ -207,56 +191,47 @@ class ZhijiDialog(QDialog):
         self.bar.hide()
         self.check.setEnabled(True)
         self.dismiss.setEnabled(True)
-        data, error = result
-        if error or not data:
-            self.reset("待重新检查")
-            self.route.clear()
+        plan, error = result
+        self.route.setText((plan.get("route") or "仅本机") if plan else "待检查")
+        if error or not plan or plan["issues"]:
+            self.plan = None
+            for cells in self.stats.values():
+                for cell in cells:
+                    cell.setText("—")
+            if plan and plan.get("completed"):
+                error = "目标端已写入，未能复查两端，请重新检查。"
+            if not error and plan:
+                error = "  ".join(LABEL[side] + " " + msg for side, msg in plan["issues"].items())
             self.status.setText(error or "未能检查知己，请重试。")
             return
-        if self.comparing:
-            dialog = ReviewDialog(self, self.plan["conflicts"], data)
-            if dialog.exec():
-                self.choices = dialog.choices()
-            dialog.deleteLater()
-        else:
-            self.plan = data
-            self.choices = {}
-        plan = self.plan
-        self.route.setText(plan["route"] or "仅本机")
-        pending = plan["pending"]
-        if plan["issues"] or any(side not in pending for side in SIDES):
-            self.reset("待重新检查")
-            for side, issue in plan["issues"].items():
-                self.cards[side].setText(issue)
-            self.status.setText("暂时无法比较两端记录，请重新检查。")
-            return
-        conflicts = plan["conflicts"]
-        for side, card in self.cards.items():
-            count = pending[side]
-            if conflicts:
-                card.setText(f"待接收 {count} 项更新（不含冲突）" if count else "仅需核对冲突")
-            else:
-                card.setText(f"待接收 {count} 项更新" if count else "无需接收更新")
-        for name, counter in self.counters.items():
-            count = plan["counts"].get(name, 0)
-            counter.setText(f"{count} 项更新" if count or conflicts else "已一致")
-        self.review.setVisible(bool(conflicts))
-        self.review.setEnabled(bool(conflicts))
-        ready = self.choices.keys() == conflicts.keys()
-        self.go.setEnabled(ready and (bool(conflicts) or any(pending.values())))
-        if not ready:
-            text = f"有 {len(conflicts)} 处冲突，请先核对并选择要保留的版本。"
-        elif self.choices:
-            text = "已选好保留版本，点击「同步知己」确认写入。"
-        elif any(pending.values()):
-            text = "点击「同步知己」合并两端的更新。"
-        elif "completed" in plan:
-            text = f"已合并 {plan['completed']} 项更新，两端记录已一致。"
-        else:
-            text = "两端记录已一致。"
-        self.status.setText(text)
-        if "completed" in plan and not conflicts and not any(pending.values()):
+
+        self.plan = plan
+        for source in SIDES:
+            summary = plan["directions"][source]
+            threads = summary["counts"]["对话"][0]
+            messages = summary["counts"]["消息"][0]
+            added, changed, removed = summary["totals"]
+            fields = (threads, messages, added - threads - messages, changed, removed)
+            for cell, count, unit in zip(
+                self.stats[source], fields, ("段", "条", "项", "项", "项")
+            ):
+                cell.setText(f"{count} {unit}")
+            self.stats[source][-1].setStyleSheet(f"color:#{tone(5)[0]}" if removed else "")
+            self.buttons[source].setEnabled(bool(plan["changes"]))
+        if plan["changes"]:
+            text = "先选方向查看明细，确认后才会覆盖。"
+            if plan.get("completed"):
+                text = "已按确认的版本覆盖，期间又有新变化。"
+            elif not all(v["groups"] for v in plan["views"].values()):
+                text = "有一台电脑的知己记录为空，请留意覆盖方向。"
+            elif all(not any(d["totals"]) for d in plan["directions"].values()):
+                text = "两端内容一致，仅有删除标记不同。"
+        elif plan.get("completed"):
+            text = f"{zj.DIRECTION[plan['completed']]}  ·  已覆盖，两端知己记录一致。"
             dissolve(self.route)
+        else:
+            text = "两端知己记录已一致。"
+        self.status.setText(text)
 
     def reject(self):
         if not self.work:
