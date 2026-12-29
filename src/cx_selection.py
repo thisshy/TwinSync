@@ -41,8 +41,14 @@ def chat_meta(row, action):
         notes.append(row["project"])
     jobs = row["choices"].get(action, []) if row["kind"] == "聊天" else []
     amount = "—"
-    if jobs and jobs[0].get("project_only"):
-        amount = "仅归属"
+    if jobs and jobs[0].get("metadata_only"):
+        amount = (
+            "仅归属"
+            if jobs[0].get("project_only")
+            else "名称与归属"
+            if "project" in jobs[0]
+            else "仅改名"
+        )
     elif jobs and all("bytes" in job["src"] for job in jobs):
         amount = size(sum(job["src"]["bytes"] for job in jobs))
         notes.extend(LABEL[j["side"]] + "会话文件 " + size(j["src"]["bytes"]) for j in jobs)
@@ -201,6 +207,7 @@ class Selection(QWidget):
         with QSignalBlocker(self.tree):
             status = self.rows[i]["status"]
             item.setText(3, status.replace("，请选方向", "") if index else status)
+            item.setText(2, chat_meta(self.rows[i], self.actions[i])[1])
             if index:
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(0, Qt.Checked)
@@ -214,6 +221,9 @@ class Selection(QWidget):
         with QSignalBlocker(self.tree):
             for i, row in enumerate(self.rows):
                 direction = self.actions[i] or ("待选方向" if row["choices"] else "跳过")
+                if direction.startswith("用") and direction.endswith("名称"):
+                    source = row["choices"][direction][0]["side"]
+                    direction = "台式机 → 笔记本" if source == "desktop" else "笔记本 → 台式机"
                 match = (
                     (not self.kind.currentIndex() or row["kind"] == self.kind.currentText())
                     and (

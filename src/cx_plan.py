@@ -3,11 +3,13 @@
 import time
 import uuid
 from collections import defaultdict
+from datetime import datetime
 
 import core as c
+import cx_names
 import cx_transfer
 import journal
-from cx_chats import ensure, match, project_hash, update_order, valid_id
+from cx_chats import ensure, match, project_hash, same_history, update_order, valid_id
 from cx_store import filetype, skill_allowed
 from file_changes import checkpoint
 from network_info import Rate
@@ -60,7 +62,17 @@ def project_side(x, y, prior, order):
     return (D if order > 0 else L) if order else c.SIDE
 
 
-def chat_plan(nodes, inv, note, now=None, same_projects=None):
+def metadata_job(side, uid, src, dst, digests, *, move=False, rename=False):
+    job = chat_job(side, uid, src, dst)
+    job.update(metadata_only=True, src_digest=digests[side], dst_digest=digests[OTHER[side]])
+    if move:
+        job.update(project=src["project"], project_only=not rename)
+    if rename:
+        job["rename"] = True
+    return job
+
+
+def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
     ensure(inv[D]["schema"] == inv[L]["schema"], "两端 Codex 数据库结构不一致")
     rows = {s: inv[s]["rows"].copy() for s in OTHER}
     ids = {s: set(inv[s]["ids"]) for s in OTHER}
@@ -70,6 +82,7 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None):
     mirrors = {twin_id(uid, side) for side in OTHER for uid in ids[side] if valid_id(uid)}
     now = int(time.time()) if now is None else now
     prior = nodes[D].cx_projects()
+    prior_names = nodes[D].cx_names()
     for s in OTHER:
         missing = (keys & ids[s]) - rows[s].keys() - mirrors
         if missing:
@@ -80,12 +93,12 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None):
         other = OTHER[side]
         x, y = rows[side][uid], rows[other].get(uid)
 
-        def line(status, job=None, tip=""):
-            choices = {}
-            if job:
+        def line(status, job=None, tip="", *, options=None, names=""):
+            choices = options or {}
+            if job and not options:
                 source = job["side"]
                 choices[LABEL[source] + " → " + LABEL[OTHER[source]]] = [job]
-            title = job["src"]["title"] if job else x["title"]
+            title = names or (job["src"]["title"] if job else x["title"])
             group = job.get("project", job["src"]["project"]) if job else x["project"]
             times = [
                 LABEL[s] + "  " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(info["date"]))
@@ -100,6 +113,7 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None):
                     choices,
                     group or "无项目",
                     max(x["date"], y["date"] if y else 0),
+                    checked=len(choices) == 1,
                     tip="\n".join([tip or status, *times]),
                 )
             )
@@ -128,36 +142,116 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None):
         elif same_projects is not None:
             same_projects[uid] = project_hash(x["project"])
 
-        n1, h1 = nodes[D].cx_probe(uid, x, uid)
-        n2, h2 = nodes[L].cx_probe(uid, y, uid)
-        if h1 == h2:
+        renamed = x["name"] != y["name"]
+        if not renamed and same_names is not None:
+            same_names[uid] = cx_names.fingerprint(x)
+        left = nodes[D].cx_probe(uid, x, uid, None, True)
+        right = nodes[L].cx_probe(uid, y, uid, None, True)
+        n1, h1 = left[:2]
+        n2, h2 = right[:2]
+        digests = {D: h1, L: h2}
+        job = None
+        if same_history(x, y, left, right):
+            if not moved and not renamed:
+                return
+            status = move if moved else ""
             if moved:
-                job = chat_job(
-                    project_from, uid, rows[project_from][uid], rows[OTHER[project_from]][uid]
+                job = metadata_job(
+                    project_from,
+                    uid,
+                    rows[project_from][uid],
+                    rows[OTHER[project_from]][uid],
+                    digests,
+                    move=True,
                 )
-                job.update(project=target, project_only=True, project_digest=h1)
-                line(move, job, "仅同步项目归属，聊天内容不变。")
-            return
-        # Only continue a prefix if the longer log is not older.
-        sender = D if order > 0 or (not order and n1 > n2) else L
-        new, old, size, n, src_hash, dst_hash = (
-            (x, y, n1, n2, h1, h2) if sender == D else (y, x, n2, n1, h2, h1)
-        )
-        if size > n and nodes[sender].cx_probe(uid, new, uid, n)[1] == dst_hash:
-            job = chat_job(sender, uid, new, old, offset=n, prefix=dst_hash)
-            status = "续传"
-        elif order:
-            job = chat_job(sender, uid, new, old, fork={"src": src_hash, "dst": dst_hash})
-            status = "新版覆盖"
         else:
-            return line("更新时间相同，跳过", tip="无法判断哪边更新，请在要保留的一端续聊后重扫。")
-        if moved:
-            job["project"] = target
-            if project_from != sender:
-                job.update(reproject_source=True, project_digest=src_hash)
-                move = LABEL[sender] + move
-            status += " · " + move
-        line(status, job)
+            # Only continue a prefix if the longer log is not older.
+            sender = D if order > 0 or (not order and n1 > n2) else L
+            new, old, size, n, src_hash, dst_hash = (
+                (x, y, n1, n2, h1, h2) if sender == D else (y, x, n2, n1, h2, h1)
+            )
+            # Opening a thread can append settings and advance updated_at even when
+            # the peer alone continued the conversation. Do not erase those turns.
+            _, _, body, end = left if sender == D else right
+            if (
+                end < size
+                and end < n
+                and new["count"] < old["count"]
+                and nodes[OTHER[sender]].cx_probe(uid, old, uid, end)[1] == body
+            ):
+                return line(
+                    "设置更新较晚，跳过", tip="另一端有新增轮次。请在手动同步中核对要保留的版本。"
+                )
+            if size > n and nodes[sender].cx_probe(uid, new, uid, n)[1] == dst_hash:
+                job = chat_job(sender, uid, new, old, offset=n, prefix=dst_hash)
+                status = "续传"
+            elif order:
+                job = chat_job(sender, uid, new, old, fork={"src": src_hash, "dst": dst_hash})
+                status = "新版覆盖"
+            else:
+                return line(
+                    "更新时间相同，跳过", tip="历史已分叉，请在手动同步中核对要保留的版本。"
+                )
+            if moved:
+                job["project"] = target
+                if project_from != sender:
+                    job.update(reproject_source=True, src_digest=src_hash)
+                    move = LABEL[sender] + move
+                status += " · " + move
+        if not renamed:
+            return line(status, job)
+
+        # The log, the project and the user-visible name may each have a different source.
+        def with_name(side):
+            if not job:
+                return metadata_job(
+                    side, uid, rows[side][uid], rows[OTHER[side]][uid], digests, rename=True
+                )
+            choice = dict(job, project_only=False)
+            if side == job["side"]:
+                choice.update(rename=True)
+            else:
+                choice.update(rename_source=True, src_digest=digests[job["side"]])
+            return choice
+
+        source = cx_names.direction(x, y, prior_names.get(uid))
+        tips = []
+        if job:
+            tips.append(status + " · " + LABEL[job["side"]] + " → " + LABEL[OTHER[job["side"]]])
+        else:
+            tips.append("只修改名称，聊天记录和项目归属不变。")
+        for device, info in ((D, x), (L, y)):
+            text = LABEL[device] + " · " + (info["name"] or info["title"])
+            if info["named_at"]:
+                text += (
+                    datetime.fromisoformat(info["named_at"])
+                    .astimezone()
+                    .strftime("  ·  命名于 %m-%d %H:%M")
+                )
+            tips.append(text)
+        prefix = status + " · " if status else ""
+        if not source:
+            options = {
+                ("用" + LABEL[s] + "名称" if job else LABEL[s] + " → " + LABEL[OTHER[s]]): [
+                    with_name(s)
+                ]
+                for s in OTHER
+            }
+            return line(
+                prefix + "改名，请选方向",
+                job,
+                "\n".join(tips),
+                options=options,
+                names=x["title"] + " / " + y["title"],
+            )
+        before, after = rows[OTHER[source]][uid], rows[source][uid]
+        status = prefix + ("用" + LABEL[source] + "名称" if job else "改名")
+        line(
+            status,
+            with_name(source),
+            "\n".join(tips),
+            names=before["title"] + " → " + after["title"],
+        )
 
     def recent(uid):
         return max(rows[s].get(uid, {}).get("date", 0) for s in OTHER)
@@ -167,7 +261,9 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None):
         try:
             ensure(valid_id(uid), "不支持的会话编号")
             compare(side, uid)
-        except ValueError as exc:
+        except (ValueError, RuntimeError, OSError) as exc:
+            if isinstance(exc, (ConnectionError, TimeoutError)):
+                raise
             r = rows[side][uid]
             results.append(
                 entry(
@@ -243,9 +339,10 @@ def scan(session, flags, mem_source=""):
         inv[side] = nodes[side].cx_scan(flags, now)
     rows = []
     same_projects = {}
+    same_names = {}
     if "chats" in flags:
-        session.note("核对最近 14 天对话、项目和更新时间")
-        rows += chat_plan(nodes, inv, session.note, now, same_projects)
+        session.note("核对最近 14 天对话、名称、项目和更新时间")
+        rows += chat_plan(nodes, inv, session.note, now, same_projects, same_names)
     add, same = preferences_plan(inv, nodes[D].cx_prior())
     rows.extend(add)
     if mem_source:
@@ -268,6 +365,7 @@ def scan(session, flags, mem_source=""):
         rows=rows,
         same=same,
         same_projects=same_projects,
+        same_names=same_names,
         running=[LABEL[s] for s in OTHER if inv[s]["running"]],
         counts=[len(inv[s].get("rows", {})) for s in OTHER],
         flags=flags,
@@ -280,7 +378,9 @@ def scan(session, flags, mem_source=""):
 
 def receivers(jobs):
     return {OTHER[j["side"]] for j in jobs if j["kind"] in ("chat", "memory")} | {
-        j["side"] for j in jobs if j["kind"] == "memory" or j.get("reproject_source")
+        j["side"]
+        for j in jobs
+        if j["kind"] == "memory" or j.get("reproject_source") or j.get("rename_source")
     }
 
 
@@ -301,6 +401,8 @@ def _apply(session, plan, jobs, log):
         )
     allowed = [j for r in plan["rows"] for opt in r["choices"].values() for j in opt]
     ensure(all(j in allowed for j in jobs), "同步清单已改变")
+    chats = [j["src_id"] for j in jobs if j["kind"] == "chat"]
+    ensure(len(chats) == len(set(chats)), "同一对话只能选择一个方向")
     busy = [LABEL[s] for s in receivers(jobs) if nodes[s].cx_busy()]
     ensure(not busy, "请先完全退出以下设备的 Codex 再试，尚未开始写入。" + "、".join(busy))
     same_projects = plan.get("same_projects", {})
@@ -312,16 +414,16 @@ def _apply(session, plan, jobs, log):
         a = nodes[s]
         b = nodes[peer]
         title = f"{idx}/{len(jobs)}  {LABEL[s]} → {LABEL[peer]}"
-        session.note("校验并打包  " + title)
+        session.note(("核对对话信息  " if job.get("metadata_only") else "校验并打包  ") + title)
         committed = False
         try:
-            if job.get("project_only"):
+            if job.get("metadata_only"):
                 uid = job["src_id"]
                 ensure(
-                    a.cx_probe(uid, job["src"], uid)[1] == job["project_digest"],
+                    a.cx_probe(uid, job["src"], uid)[1] == job["src_digest"],
                     "来源对话已变化，请重新扫描",
                 )
-                b.cx_project(job)
+                b.cx_metadata(job)
             else:
                 meta = a.cx_export(job)
                 sent = cx_transfer.begin(a, b, job, meta)
@@ -347,14 +449,17 @@ def _apply(session, plan, jobs, log):
                 session.note("接收端校验与写入  " + title)
                 checkpoint(session)
                 b.cx_commit(job, meta)
-                if job.get("reproject_source"):
-                    a.cx_project(job)
+            if job.get("reproject_source") or job.get("rename_source"):
+                a.cx_metadata(job, True)
             committed = True
             done += 1
             log.codex(job)
             if job["kind"] == "chat" and "same_projects" in plan:
                 nodes[D].cx_record_projects(
                     {job["dest_id"]: project_hash(job.get("project", job["src"]["project"]))}
+                )
+                nodes[D].cx_record_names(
+                    {job["dest_id"]: cx_names.fingerprint(cx_names.chosen(job))}
                 )
             if job["kind"] == "files":
                 nodes[D].cx_record({k: v[0] for k, v in job["items"].items()})
@@ -375,6 +480,8 @@ def _apply(session, plan, jobs, log):
                     pass
     if same_projects:
         nodes[D].cx_record_projects(same_projects)
+    if plan.get("same_names"):
+        nodes[D].cx_record_names(plan["same_names"])
     if plan["same"]:
         nodes[D].cx_record(plan["same"])
     return done

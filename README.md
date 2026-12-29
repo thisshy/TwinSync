@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <sub>TwinSync 3.8.0 · 3.7 版界面实录，使用示例数据 · <a href="docs/images/overview.gif">完整动图</a> · <a href="docs/images/overview.png">静态总览</a> · <a href="docs/guide.md#界面与动效">动效设置</a></sub>
+  <sub>TwinSync 3.8.1 · 3.7 版界面实录，使用示例数据 · <a href="docs/images/overview.gif">完整动图</a> · <a href="docs/images/overview.png">静态总览</a> · <a href="docs/guide.md#界面与动效">动效设置</a></sub>
 </p>
 
 ## 切换设备
@@ -31,7 +31,7 @@
 | --- | --- |
 | [文件](docs/guide.md#文件范围与冲突) | 每个文件的传输方向和大小。只改了名称或位置的文件，能唯一匹配时无需重传。 |
 | [Git](docs/guide.md#git-仓库) | 两端版本、远端 `main` 和待提交的改动。图片和 PDF 可以单独传输，无需加入 Git。 |
-| [Codex](docs/guide.md#codex-对话与记忆) | 近 14 天内任一端更新过的主对话，按项目分组并标明同步方向。规则、自定义技能和记忆笔记可单独勾选。 |
+| [Codex](docs/guide.md#codex-对话与记忆) | 近 14 天内任一端更新过的主对话，按项目分组，改名和续聊可分别同步。规则、自定义技能和记忆笔记可单独勾选。 |
 
 ![切换到笔记本。先核对文件与 Git，再搜索 WaveLab 项目，逐条勾选要同步的 Codex 对话。](docs/images/handoff.gif)
 
@@ -72,10 +72,11 @@
 - **Codex 对话**　此功能依赖客户端本地数据格式，仍属实验性功能。同一条聊天在两边分别续聊后，以最后更新时间较晚的一版覆盖旧版，即使新版更短。时间相同且历史分叉时跳过。归档、子对话和登录配置不参与同步，完整记忆库默认关闭。
 
 <details>
-<summary><strong>版本记录</strong>　3.8.0 及早期更新</summary>
+<summary><strong>版本记录</strong>　3.8.1 及早期更新</summary>
 
 | 版本 | 主要变化 |
 | --- | --- |
+| 3.8.1 | [Codex 对话改名](docs/guide.md#codex-对话与记忆)独立判断方向。只改名时不重传聊天，命名冲突可手选。 |
 | 3.8.0 | [知己单向同步](docs/guide.md#知己手动同步)，按方向预览新增、改写和移除，确认后只更新目标端。 |
 | 3.7.0 | [界面与动效](docs/guide.md#界面与动效)，新增动态状态栏、深浅主题切换和减少动效选项。 |
 | 3.6.0 | [知己手动同步](docs/guide.md#知己手动同步)，支持预览更新和核对冲突。 |

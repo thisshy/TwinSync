@@ -165,11 +165,11 @@ def chat_rows(session, only=None, include_equal=False, details=None):
                 owner and any(inv[s]["owner"] != owner for s in PEER) for owner in owners
             ):
                 problems.append("两端对话所属账号不一致")
-        digests = {}
+        probes = {}
         if not problems:
             for side, info in infos.items():
                 try:
-                    digests[side] = nodes[side].cx_probe(uid, info, uid)[1]
+                    probes[side] = nodes[side].cx_probe(uid, info, uid, None, True)
                 except ConnectionError:
                     raise
                 except (OSError, ValueError, RuntimeError) as error:
@@ -186,8 +186,12 @@ def chat_rows(session, only=None, include_equal=False, details=None):
                     )
                 )
             continue
-        identical = len(infos) == 2 and digests[D] == digests[L]
-        same = identical and infos[D]["project"].casefold() == infos[L]["project"].casefold()
+        digests = {s: p[1] for s, p in probes.items()}
+        pair = len(infos) == 2
+        identical = pair and ch.same_history(infos[D], infos[L], probes[D], probes[L])
+        moved = pair and infos[D]["project"].casefold() != infos[L]["project"].casefold()
+        renamed = pair and infos[D]["name"] != infos[L]["name"]
+        same = identical and not moved and not renamed
         if same and not include_equal:
             continue
         copies = {}
@@ -199,10 +203,13 @@ def chat_rows(session, only=None, include_equal=False, details=None):
                 continue
             job = cx.chat_job(s, uid, info, infos.get(other))
             if identical:
-                job.update(project_only=True, project=info["project"], project_digest=digests[s])
+                job = cx.metadata_job(
+                    s, uid, info, infos[other], digests, move=moved, rename=renamed
+                )
             elif len(infos) == 2:
                 job.update(
                     manual_from=s,
+                    rename=renamed,
                     fork={"src": digests[s], "dst": digests[other]},
                     project=info["project"],
                 )
@@ -218,7 +225,9 @@ def chat_rows(session, only=None, include_equal=False, details=None):
             meta=infos,
             copies=copies,
             hashes=digests,
-            project_only=identical and not same,
+            project_only=identical and moved and not renamed,
+            name_only=identical and renamed and not moved,
+            name_and_project=identical and renamed and moved,
             same=same,
             held=uid in held,
         )
@@ -262,7 +271,7 @@ def scan(session, kind, scope, only=None, include_equal=False):
             ) - len(rows)
         data.update(plan=p, rows=rows, skipped=extra + len(p.get("blocked", ())))
     else:
-        session.note("核对最近 14 天的主对话和项目归属…")
+        session.note("核对最近 14 天的主对话、名称和项目归属…")
         data["skip_details"] = []
         rows, skipped = chat_rows(session, only, include_equal, data["skip_details"])
         data.update(rows=rows, skipped=skipped)

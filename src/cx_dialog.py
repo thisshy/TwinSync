@@ -78,7 +78,7 @@ class CodexDialog(QDialog):
         hint = label(
             "当前目录范围内的文件与 Git 仓库，加上所选 Codex 内容。双向核对后再确认。"
             if switch
-            else "任一端近 14 天更新的主对话    ·    不含归档和子对话    ·    跟随项目移动",
+            else "任一端近 14 天更新的主对话    ·    不含归档和子对话    ·    同步名称和项目归属",
             "small",
         )
         hint.setWordWrap(True)
@@ -443,8 +443,11 @@ class CodexDialog(QDialog):
             if snap["error"]:
                 lines.append("Codex 扫描失败，本次不会传输 Codex。")
             details.extend(detail_lines(p, actions))
-        lines.append(f"Codex 已选 {len(picks)} 项，共 {len(jobs)} 次传输。")
-        lines.append("直接覆盖接收端旧版本，不留备份。")
+        lines.append(f"Codex 已选 {len(picks)} 项，共 {len(jobs)} 次操作。")
+        if jobs and all(j.get("metadata_only") for j in jobs):
+            lines.append("所选 Codex 项仅更新名称或项目归属，聊天记录保持不变。")
+        elif jobs:
+            lines.append("直接覆盖接收端旧版本，不留备份。")
         if hidden:
             lines.append(f"包含筛选隐藏的 {hidden} 项。")
         if sides:
@@ -466,7 +469,18 @@ class CodexDialog(QDialog):
         deletes = fc.deletion_list(p, [k for k, v in actions.items() if v == "remove"]) if p else []
         for i, row, selected in picks:
             action = self.selection.actions[i]
-            if any("project" in job for job in selected):
+            if selected[0].get("rename") or selected[0].get("rename_source"):
+                job = selected[0]
+                kept = job["dst"] if job.get("rename_source") else job["src"]
+                action = LABEL[job["side"]] + " → " + LABEL[cx.OTHER[job["side"]]]
+                action += (
+                    "（"
+                    + row["status"].replace("，请选方向", "")
+                    + "，保留「"
+                    + kept["title"]
+                    + "」）"
+                )
+            elif any("project" in job for job in selected):
                 action += "（" + row["status"] + "）"
             details.append(f"{action} · {row['project'] or row['kind']} · {row['title']}")
         question = "确认双向同步，准备切换到" + self.target + "？" if p else "执行所选 Codex 同步？"

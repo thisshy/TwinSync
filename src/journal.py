@@ -106,10 +106,20 @@ class Log:
                 name = (
                     (clean(job.get("project", src.get("project"))) or "无项目")
                     + " / "
-                    + (clean(src.get("title")) or "未命名对话")
+                    + (
+                        clean((job["dst"] if job.get("rename_source") else src).get("title"))
+                        or "未命名对话"
+                    )
                 )
                 self.add(
-                    "Codex 项目" if job.get("project_only") else "Codex 聊天", name, side, status
+                    "Codex 项目"
+                    if job.get("project_only")
+                    else "Codex 改名"
+                    if job.get("metadata_only")
+                    else "Codex 聊天",
+                    name,
+                    side,
+                    status,
                 )
             elif job["kind"] in ("files", "memory"):
                 memory = job["kind"] == "memory"

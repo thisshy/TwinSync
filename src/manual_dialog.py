@@ -367,6 +367,10 @@ class ManualDialog(QDialog):
             if row.get("held")
             else "相同"
             if row.get("same")
+            else "仅改名"
+            if row.get("name_only")
+            else "改名与归属"
+            if row.get("name_and_project")
             else "仅归属"
             if row.get("project_only")
             else ""

@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 
 import core as c
+import cx_names
 import cx_transfer
 
 try:
@@ -176,6 +177,7 @@ def settings(db, prefix=""):
         all(isinstance(data[k], list if k == LOOSE else dict) for k in SETTINGS),
         "不支持的侧栏数据格式",
     )
+    data["marked_names"] = cx_names.markers(db, prefix)
     return data
 
 
@@ -359,7 +361,7 @@ def eligible(row, cutoff):
     )
 
 
-def describe(home, row, hist, ui, pm, now):
+def describe(home, row, hist, ui, pm, now, index):
     uid = row["id"]
     name = ((row["name"] or row["title"] or "").strip() or "未命名对话").splitlines()[0][:140]
     result = dict(title=name, date=row["updated_at"], project="", reason="", count=0)
@@ -367,7 +369,7 @@ def describe(home, row, hist, ui, pm, now):
         result["project"] = membership(row, ui, pm)
         ensure(row["history_mode"] == "paginated", "当前会话格式不支持")
         turns = hist.execute(
-            "SELECT status FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC",
+            "SELECT status,turn_id FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC",
             (uid,),
         ).fetchall()
         result["count"] = len(turns)
@@ -383,6 +385,8 @@ def describe(home, row, hist, ui, pm, now):
         ensure(first.get("id") == uid, "会话内容与 ID 不符")
         ensure(not first.get("history_base"), "依赖其他对话的分支暂不单独迁移")
         result.update(
+            **cx_names.metadata(row, ui, index),
+            turn_ids=hashlib.sha256(repr([tuple(t) for t in turns]).encode()).hexdigest(),
             stamp=[row["updated_at_ms"], st.st_size, st.st_mtime_ns],
             bytes=st.st_size,
             owner=identity(row["creator_user_id"], row["creator_account_id"]),
@@ -422,9 +426,10 @@ def catalog(home, now, requested=None):
             cutoff = 0
             records = (r for uid in requested for r in state.execute(query + " AND id=?", (uid,)))
         rows = {}
+        index = cx_names.read_index(home)
         for row in records:
             if eligible(row, cutoff):
-                rows[row["id"]] = dict(describe(home, row, hist, ui, pm, now), schema=schema)
+                rows[row["id"]] = dict(describe(home, row, hist, ui, pm, now, index), schema=schema)
         return dict(
             rows=rows,
             archived=archived,
@@ -460,7 +465,8 @@ def single(home, uid, expected, *, allow_old=False):
         )
         ui = settings(side)
         meta = dict(
-            describe(home, row, hist, ui, projects(db, ui), now), schema=compatible(db, hist)
+            describe(home, row, hist, ui, projects(db, ui), now, cx_names.read_index(home)),
+            schema=compatible(db, hist),
         )
         ensure(meta == expected and not meta["reason"], "扫描后对话或项目已变化，请重新扫描")
         return file_for(home, row)
@@ -492,19 +498,56 @@ def log_blocks(file, src, dst):
                     yield remap(line, a, b)
 
 
-def probe(home, uid, expected, canonical, limit=None):
+def history_end(tail):
+    """Ignore only complete trailing settings events, never a turn or an interior record."""
+    end = len(tail)
+    while end and tail[end - 1] == 10:
+        start = tail.rfind(b"\n", 0, end - 1) + 1
+        if not start or b"thread_settings_applied" not in tail[start:end]:
+            break
+        try:
+            event = json.loads(tail[start:end])
+            if (
+                event["type"] != "event_msg"
+                or event["payload"]["type"] != "thread_settings_applied"
+            ):
+                break
+        except (TypeError, KeyError, ValueError):
+            break
+        end = start
+    return end
+
+
+def probe(home, uid, expected, canonical, limit=None, compare=False):
     f = single(home, uid, expected, allow_old=True)
     ensure(f and valid_id(canonical), "无效对话")
     n = 0
     sha = hashlib.sha256()
+    tail = b""
     for chunk in log_blocks(f, uid, canonical):
         if limit is not None:
             chunk = chunk[: limit - n]
         n += len(chunk)
-        sha.update(chunk)
+        if compare:
+            # Keep a bounded tail, even for very large compressed histories.
+            data = tail + chunk
+            sha.update(memoryview(data)[:-65536])
+            tail = data[-65536:]
+        else:
+            sha.update(chunk)
         if n == limit:
             break
-    return [n, sha.hexdigest()]
+    if not compare:
+        return [n, sha.hexdigest()]
+    body = sha.copy()
+    end = history_end(tail)
+    body.update(tail[:end])
+    sha.update(tail)
+    return [n, sha.hexdigest(), body.hexdigest(), n - len(tail) + end]
+
+
+def same_history(a, b, left, right):
+    return left[1] == right[1] or (left[2] == right[2] and a["turn_ids"] == b["turn_ids"])
 
 
 def data_rows(home, uid):
@@ -618,10 +661,15 @@ def check_target(conn, row, expected, ui, pm):
         "目标对话已变化",
     )
     ensure(membership(row, ui, pm) == expected["project"], "目标项目已变化")
+    ensure((row["name"] or None) == expected["name"], "目标对话名称已变化")
+    ensure(
+        ((row["creator_account_id"], row["id"]) in ui["marked_names"]) == expected["manual_name"],
+        "目标对话命名状态已变化",
+    )
 
 
-def set_project(home, job):
-    # The two logs match, or the newer log was just sent in the opposite direction.
+def set_metadata(home, job, source=False):
+    """Write only the reviewed fields. A project move and a rename may travel opposite ways."""
     require_idle()
     uid = job["dest_id"]
     src, dst = job["src"], job["dst"]
@@ -633,30 +681,48 @@ def set_project(home, job):
         "对话编号、账号或结构不匹配",
     )
     ensure(max(src["date"], dst["date"]) >= int(time.time()) - DAYS * 86400, "对话已超出两周")
-    expected, other = (src, dst) if job.get("reproject_source") else (dst, src)
-    name = other["project"]
-    ensure(name == job["project"], "项目方向已变化")
-    ensure(
-        probe(home, uid, expected, uid)[1] == job["project_digest"], "对话内容已变化，请重新扫描"
+    expected, other = (src, dst) if source else (dst, src)
+    digest = job["src_digest" if source else "dst_digest"]
+    move = (
+        job.get("reproject_source")
+        if source
+        else "project" in job and not job.get("reproject_source")
     )
+    rename = job.get("rename_source" if source else "rename")
+    ensure(move or rename, "没有确认的改名或项目变更")
+    ensure(probe(home, uid, expected, uid)[1] == digest, "对话内容已变化，请重新扫描")
     with closing(connect_target(home)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         ui = settings(conn, "sidebar.")
         pm = projects(conn, ui)
-        key = match(name, pm)
         row = conn.execute("SELECT * FROM threads WHERE id=?", (uid,)).fetchone()
         check_target(conn, row, expected, ui, pm)
         ensure(not expected["owner"] or latest_owner(conn) == expected["owner"], "接收端账号不匹配")
         require_idle()
-        conn.execute(
-            "UPDATE threads SET project_id=? WHERE id=?", (pm[key]["server"] if key else None, uid)
-        )
-        assign_project(conn, ui, uid, key)
+        if move:
+            name = other["project"]
+            ensure(name == job["project"], "项目方向已变化")
+            key = match(name, pm)
+            conn.execute(
+                "UPDATE threads SET project_id=? WHERE id=?",
+                (pm[key]["server"] if key else None, uid),
+            )
+            assign_project(conn, ui, uid, key)
+        if rename:
+            conn.execute("UPDATE threads SET name=? WHERE id=?", (other["name"], uid))
+            cx_names.set_marker(conn, row, ui, other["manual_name"])
         updated = conn.execute("SELECT * FROM threads WHERE id=?", (uid,)).fetchone()
         ensure(
-            membership(updated, settings(conn, "sidebar."), pm).casefold() == name.casefold(),
+            (updated["name"] or None) == (other if rename else expected)["name"], "对话名称核对失败"
+        )
+        ensure(
+            membership(updated, settings(conn, "sidebar."), pm).casefold()
+            == (other if move else expected)["project"].casefold(),
             "侧栏项目核对失败",
         )
+        with cx_names.index_update(home, uid, other if rename else None):
+            require_idle()
+            conn.commit()
 
 
 def import_chat(home, job, z):
@@ -695,6 +761,10 @@ def import_chat(home, job, z):
         validate_fork(job)
         ensure(meta["hash"] == fork["src"], "来源对话与扫描结果不符")
     ensure(bool(f) == bool(offset or fork), "不能覆盖未确认的对话")
+    ensure((h["name"] or None) == job["src"]["name"], "来源对话名称已变化")
+    update_name = not f or job.get("rename")
+    if f and job["src"]["name"] != job["dst"]["name"]:
+        ensure(bool(job.get("rename")) != bool(job.get("rename_source")), "请核对改名方向")
     if not f:
         stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime(h["created_at"]))
         rel = (
@@ -758,9 +828,10 @@ def import_chat(home, job, z):
                             )
                         }
                         ensure(old_turns <= {t["turn_id"] for t in turns}, "对话发生分叉")
+                    if not update_name:
+                        h["name"] = old["name"]
                     for col in (
                         "cwd",
-                        "name",
                         "is_pinned",
                         "thread_section_id",
                         "section_position",
@@ -803,6 +874,8 @@ def import_chat(home, job, z):
                 for t in TABLES[1:]:
                     for r in data[t]:
                         add_row(conn, t, r)
+                if update_name:
+                    cx_names.set_marker(conn, h, ui, job["src"]["manual_name"])
                 if not old or name.casefold() != job["dst"]["project"].casefold():
                     assign_project(conn, ui, uid, key)
                 ensure(
@@ -815,7 +888,9 @@ def import_chat(home, job, z):
                 try:
                     new.rename(f)
                     swapped = True
-                    conn.commit()
+                    with cx_names.index_update(home, uid, job["src"] if update_name else None):
+                        require_idle()
+                        conn.commit()
                 except Exception:
                     if swapped:
                         f.unlink(missing_ok=True)

@@ -301,24 +301,36 @@ class Store:
     def cx_remove_chat(self, uid, expected, digest, recent):
         ch.remove_chat(self.home, uid, expected, digest, recent)
 
-    def cx_project(self, job):
-        ch.set_project(self.home, job)
+    def cx_metadata(self, job, source=False):
+        ch.set_metadata(self.home, job, source)
+
+    def _chat_baseline(self, field, entries=None):
+        path = c.path(self.state, f"codex-{field}.json")
+        seen = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
+        if entries is None:
+            return seen
+        for uid, digest in entries.items():
+            ensure(ch.valid_id(uid) and re.fullmatch("[0-9a-f]{64}", digest), "无效的对话同步记录")
+            seen[uid] = digest
+        with c.staging_dir(self.state) as tmp:
+            target = tmp / "data"
+            target.write_text(json.dumps(seen), encoding="utf8")
+            os.replace(target, path)
 
     def cx_projects(self):
-        path = c.path(self.state, "codex-projects.json")
-        return json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
+        return self._chat_baseline("projects")
 
     def cx_record_projects(self, entries):
-        seen = self.cx_projects()
-        for uid, digest in entries.items():
-            ensure(ch.valid_id(uid) and re.fullmatch("[0-9a-f]{64}", digest), "无效的项目同步记录")
-            seen[uid] = digest
-        tmp = c.path(self.state, "codex-projects.tmp")
-        tmp.write_text(json.dumps(seen), encoding="utf8")
-        os.replace(tmp, c.path(self.state, "codex-projects.json"))
+        self._chat_baseline("projects", entries)
 
-    def cx_probe(self, uid, expected, canonical, limit=None):
-        return ch.probe(self.home, uid, expected, canonical, limit)
+    def cx_names(self):
+        return self._chat_baseline("names")
+
+    def cx_record_names(self, entries):
+        self._chat_baseline("names", entries)
+
+    def cx_probe(self, uid, expected, canonical, limit=None, compare=False):
+        return ch.probe(self.home, uid, expected, canonical, limit, compare)
 
     def cx_busy(self):
         return ch.running()
