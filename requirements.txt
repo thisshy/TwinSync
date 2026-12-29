@@ -1,3 +1,6 @@
 PySide6-Essentials==6.12.1
+cryptography==51.0.1
+qrcode==8.3.1
+pywin32==312
 pyinstaller==6.22.3
 backports.zstd==1.9.0; python_version < "3.14"

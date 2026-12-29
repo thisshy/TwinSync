@@ -65,6 +65,7 @@ def write_prefs(settings):
 
 
 SHAPES = {
+    "phone": '<rect x="5.5" y="2" width="13" height="20" rx="3"/><path d="M10 5h4m-3 14h2"/>',
     "moon": '<path d="M20.5 14A9 9 0 1 1 10 3.5 7.7 7.7 0 0 0 20.5 14Z"/><path d="M17 3v5m-2.5-2.5h5"/>',
     "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4L19 5"/>',
     "search": '<circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/>',

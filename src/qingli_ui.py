@@ -93,6 +93,7 @@ class QingLiDialog(QDialog):
         self.setMinimumWidth(510)
         self.resize(588, 400)
         self.work = self.plan = None
+        self.phone_changed = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(14)
@@ -106,6 +107,10 @@ class QingLiDialog(QDialog):
         head.addLayout(heading, 1)
         self.route = label("检查连接中", "route")
         head.addWidget(self.route)
+        self.phone = button("手机同步", "phone")
+        self.phone.setAutoDefault(False)
+        self.phone.clicked.connect(self.open_phone)
+        head.addWidget(self.phone)
         layout.addLayout(head)
 
         devices = QHBoxLayout()
@@ -162,6 +167,21 @@ class QingLiDialog(QDialog):
         recolor_buttons(self)
         QTimer.singleShot(0, self, self.preview)
 
+    def open_phone(self):
+        from qingli_phone_ui import PhoneDialog
+
+        dialog = PhoneDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.stop()
+            dialog.deleteLater()
+        if dialog.changed:
+            if self.work:
+                self.phone_changed = True
+            else:
+                self.preview()
+
     def preview(self):
         if not self.work:
             self.plan = None
@@ -184,6 +204,7 @@ class QingLiDialog(QDialog):
 
     def run(self, action, compare=False):
         self.comparing = compare
+        self.phone.setEnabled(self.plan is None)
         self.go.setEnabled(False)
         self.check.setEnabled(False)
         self.dismiss.setEnabled(False)
@@ -200,6 +221,11 @@ class QingLiDialog(QDialog):
         self.work.deleteLater()
         self.work = None
         self.bar.hide()
+        self.phone.setEnabled(True)
+        if self.phone_changed:
+            self.phone_changed = False
+            self.preview()
+            return
         self.check.setEnabled(True)
         self.dismiss.setEnabled(True)
         data, error = result

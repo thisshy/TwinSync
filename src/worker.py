@@ -16,7 +16,7 @@ from zhiji_store import (
     zhiji_replace,
 )
 
-VERSION = "3.8.2"
+VERSION = "3.9.0"
 OPS = {
     fn.__name__: fn
     for fn in (

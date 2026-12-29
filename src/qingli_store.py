@@ -209,21 +209,24 @@ class Store:
             merged = rows + additions
             hashes = self.build_index(merged)
             require(stamp_for(hashes) == expected, CHANGED)
-            payload = _encode(merged)
-            tmp = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    dir=self.root, prefix="qingli-ts-", delete=False
-                ) as out:
-                    tmp = Path(out.name)
-                    out.write(payload)
-                    out.flush()
-                    os.fsync(out.fileno())
-                os.replace(tmp, self.file)
-            finally:
-                if tmp:
-                    tmp.unlink(missing_ok=True)
+            self.save_locked(_encode(merged))
         return expected
+
+    def save_locked(self, payload):
+        """Atomically install a checked journal, with cycle-write.lock already held."""
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=self.root, prefix="qingli-ts-", delete=False
+            ) as out:
+                tmp = Path(out.name)
+                out.write(payload)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, self.file)
+        finally:
+            if tmp:
+                tmp.unlink(missing_ok=True)
 
 
 def qingli_preview():
