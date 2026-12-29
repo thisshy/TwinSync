@@ -152,6 +152,40 @@ def match_edits(plan, nodes, moves, removals, review):
     removals[:] = [key for key in removals if key not in held]
 
 
+def confirm_copies(nodes, copies):
+    """A complete copy establishes a pair even before the next scan."""
+    local = {side: {} for side in PEER}
+    for key, (side, info, received) in copies.items():
+        if len(info) > 4:
+            local[side][key] = info[4]
+            local[PEER[side]][key] = received
+    for side, identities in local.items():
+        if identities:
+            nodes[side].confirm_pairs(identities)
+
+
+def record_copies(nodes, copies):
+    nodes["desktop"].base_put({k: c.comparable(item[1]) for k, item in copies.items()})
+    confirm_copies(nodes, copies)
+    copies.clear()
+
+
+def guard_deletions(plan, nodes, scans):
+    """Keep ambiguous restorations out of both deletion and move inference."""
+    unconfirmed = set()
+    for side, scan in scans.items():
+        pending = set(scan.get("unpaired", ()))
+        unconfirmed.update(pending)
+        files = plan["files"][side]
+        matched = {k: files[k][4] for k in pending & plan["equal"].keys() if files[k][4]}
+        if matched:
+            nodes[side].confirm_pairs(matched)
+    review = [k for k in plan["deleted"] if k in unconfirmed]
+    if review:
+        plan["conf"].extend(review)
+        plan["deleted"] = [k for k in plan["deleted"] if k not in unconfirmed]
+
+
 def classify(plan, nodes=None):
     """Keep independent folder pairs out of each other's rename inference."""
     from folder_roots import root_key
@@ -289,11 +323,12 @@ def apply_changes(session, plan, log, failed, send_update):
                 if changed(plan, old, new, side):
                     if session.nodes[side].move_candidates([old], [new]) != {old: [new]}:
                         raise ValueError("改名依据已变化，请重新扫描")
-                    send_update(old, new, side, src, dst)
+                    received = send_update(old, new, side, src, dst)
                 else:
                     session.nodes[side].verify_move(old, new, src)
-                    session.nodes[peer].move_synced(old, new, dst)
+                    received = session.nodes[peer].move_synced(old, new, dst)
                 db.base_move(old, new, plan["base"][old], c.comparable(src))
+                confirm_copies(session.nodes, {new: (side, src, received)})
                 moved += 1
                 log.add(action(plan, old, new, side), old + " → " + new, journal.TO[side])
             except StopRequested:

@@ -12,6 +12,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 import folder_roots as roots
+import git_guard
 from git_proxy import apply_github_proxy
 from settings import read_config
 
@@ -313,16 +314,11 @@ def change_list(r):
         if not p.is_file():
             continue
         with p.open("rb") as f:
-            first = f.read(8192)
-            if b"\0" in first:
-                continue
-            if re.search(
-                rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[a-zA-Z0-9]{30,}|github_pat_[a-zA-Z0-9_]{35,}",
-                first,
-            ):
-                sensitive.append(x)
-                continue
-        todo[x] = hashfile(p)
+            digest, protected, binary = git_guard.inspect(f)
+        if protected:
+            sensitive.append(x)
+        elif not binary:
+            todo[x] = digest
     return todo, sensitive
 
 
@@ -379,10 +375,13 @@ def move_candidates(old_keys, new_keys):
     with closing(sqlite3.connect(STATE / "hash.sqlite")) as db:
 
         def lookup(k):
-            return db.execute(
-                "SELECT i.file_id, c.stamp, c.sha FROM cache c LEFT JOIN file_ids i ON c.k=i.k WHERE c.k=?",
-                (k,),
-            ).fetchone()
+            return (
+                db.execute(
+                    "SELECT i.file_id, c.stamp, c.sha FROM cache c LEFT JOIN file_ids i ON c.k=i.k WHERE c.k=?",
+                    (k,),
+                ).fetchone()
+                or db.execute("SELECT file_id, NULL, NULL FROM file_ids WHERE k=?", (k,)).fetchone()
+            )
 
         ids, legacy = {}, {}
         for key in new_keys:
@@ -402,7 +401,45 @@ def move_candidates(old_keys, new_keys):
         return matches
 
 
-def file_scan(folders, watching=None):
+def remember_absences(db, known, files, selected, full):
+    """A restored path can have the same digest, timestamps and even the same file ID."""
+    # Pre-upgrade file_ids describe the last scan, not necessarily a matched pair.
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='unpaired'"
+    ).fetchone():
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        db.execute("CREATE TABLE unpaired(k TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO unpaired SELECT k FROM file_ids")
+    pending = {r[0] for r in db.execute("SELECT k FROM unpaired")}
+    lost = set()
+    for key in known.keys() - files.keys() - pending:
+        if (
+            full
+            or ("/" not in key and "." in selected)
+            or any(key.startswith(folder + "/") for folder in selected)
+        ):
+            lost.add(key)
+    # An unknown or replaced file must be seen equal on both sides before it
+    # can count as the unchanged survivor of a deletion.
+    lost.update(k for k, info in files.items() if not info[4] or known.get(k) != info[4])
+    db.executemany("INSERT OR IGNORE INTO unpaired VALUES (?)", ((k,) for k in lost - pending))
+    return sorted((pending | lost) & files.keys())
+
+
+def confirm_pairs(identities):
+    """Cache verified local identities in batches, including newly published files."""
+    with closing(sqlite3.connect(STATE / "hash.sqlite")) as db, db:
+        pairs = [(k, identity) for k, identity in identities.items() if identity]
+        db.executemany(
+            "DELETE FROM cache WHERE k=? AND NOT EXISTS(SELECT 1 FROM file_ids WHERE k=? AND file_id=?)",
+            ((k, k, identity) for k, identity in pairs),
+        )
+        db.executemany("INSERT OR REPLACE INTO file_ids VALUES(?,?)", pairs)
+        db.executemany("DELETE FROM unpaired WHERE k=?", ((k,) for k, _ in pairs))
+
+
+def file_scan(folders, watching=None, full=False):
     from retention import Tracker
 
     tracker = Tracker(watching or {})
@@ -484,6 +521,8 @@ def file_scan(folders, watching=None):
                     row = db.execute(
                         "select sha from cache where k=? and stamp=?", (key, stamp)
                     ).fetchone()
+                    if not identity or known_ids.get(key) != identity:
+                        row = None
                     sha = row[0] if row else hashfile(p)
                     if not row:
                         db.execute("insert or replace into cache values(?,?,?)", (key, stamp, sha))
@@ -495,7 +534,7 @@ def file_scan(folders, watching=None):
                         db.execute(
                             "insert or replace into comparisons values(?,?,?)", (key, sha, norm)
                         )
-                    result[key] = [sha, st.st_size, st.st_mtime_ns, norm]
+                    result[key] = [sha, st.st_size, st.st_mtime_ns, norm, identity]
             except OSError as e:
                 errors.append(str(e))
 
@@ -503,6 +542,7 @@ def file_scan(folders, watching=None):
         if any(not roots.root_key(k) for k in selected):
             walk(ROOT)
         roots.scan_roots(selected, walk, dirs, errors, blocked)
+        unpaired = [] if errors else remember_absences(db, known_ids, result, selected, full)
         if changed_ids and not errors:
             db.executemany("INSERT OR REPLACE INTO file_ids VALUES (?,?)", changed_ids)
         db.commit()
@@ -515,6 +555,7 @@ def file_scan(folders, watching=None):
         blocked=blocked,
         linked=linked,
         tracked=tracker.found,
+        unpaired=unpaired,
     )
 
 
@@ -698,6 +739,8 @@ def commit_files(r, reviewed, ignore=False, allowed=None):
                 raise ValueError("敏感文件变更")
             names.append(name)
     if ignore and (new := rules(r)):
+        if ".gitignore" in hidden:
+            raise ValueError("忽略规则中含敏感内容，已停止")
         f = path(check(r), ".gitignore")
         f.write_text(new, encoding="utf-8", newline="\n")
         if ".gitignore" not in names:
@@ -706,7 +749,14 @@ def commit_files(r, reviewed, ignore=False, allowed=None):
         return origin(r)
     data = b"".join(n.encode() + b"\0" for n in names)
     git(r, "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul", data=data)
-    if git(r, "diff", "--cached", "--name-only", "-z"):
+    staged = entries(git(r, "diff", "--cached", "--name-only", "--no-renames", "-z"))
+    if staged:
+        if not set(staged).issubset(names):
+            raise ValueError("出现未预览的暂存文件，已停止提交")
+        raw = git(r, "diff", "--cached", "--raw", "--no-renames", "--no-abbrev", "-z")
+        git_guard.verify(
+            check(r), {oid: p for p, oid in git_guard.blobs(raw) if p not in (allowed or {})}, FLAGS
+        )
         git(r, "commit", "-m", "同步桌面文档与脚本 · " + time.strftime("%Y-%m-%d %H:%M"))
     return origin(r)
 
@@ -812,7 +862,22 @@ def push(r, ref, allowed):
     ]
     if invalid:
         raise ValueError("提交历史含非文本或受保护文件，暂停推送：" + "、".join(invalid[:4]))
-    git(r, "push", "origin", "HEAD:refs/heads/main", timeout=200)
+    # Inspect all unpublished versions, including merges and files removed again.
+    span = ref + ".." + head
+    raw = git(r, "log", "-m", "--format=", "--raw", "--no-renames", "--no-abbrev", "-z", span)
+    new = set(git(r, "rev-list", "--objects", "--no-object-names", span).splitlines())
+    approved = {p: git(r, "rev-parse", "--verify", head + ":" + p) for p in allowed}
+    objects = {}
+    for name, oid in git_guard.blobs(raw):
+        if oid not in new or approved.get(name) == oid:
+            continue
+        if not textpath(name) or SECRET.match(Path(name).name):
+            raise ValueError("提交历史含非文本或受保护文件，暂停推送 · " + name)
+        objects[oid] = name
+    git_guard.verify(check(r), objects, FLAGS)
+    if origin(r) != head:
+        raise ValueError("待推送的版本已变化，请重扫")
+    git(r, "push", "origin", head + ":refs/heads/main", timeout=200)
     return head
 
 
@@ -1124,17 +1189,21 @@ def move_synced(old, new, info):
         raise ValueError("移动路径已变化，请重扫")
     # Windows rename never replaces a different file. No copy or fallback delete.
     source.rename(dest)
-    return True
+    return file_identity(dest)
 
 
 def remove_synced(key, old):
     if not old or not key:
         raise ValueError("缺少待删除的版本")
     target = file_target(key, True)
-    if target.stat().st_mtime_ns != old[2]:
+    if target.stat().st_mtime_ns != old[2] or (len(old) > 4 and file_identity(target) != old[4]):
         raise ValueError("待删除文件已变化，请重扫")
     check_previous(target, old)
-    if file_target(key, True) != target or target.stat().st_mtime_ns != old[2]:
+    if (
+        file_target(key, True) != target
+        or target.stat().st_mtime_ns != old[2]
+        or (len(old) > 4 and file_identity(target) != old[4])
+    ):
         raise ValueError("文件已变化")
     target.unlink()
     history("已同步删除 · " + key)
@@ -1340,6 +1409,7 @@ class Stream:
         self.tmp = None
         if self.partial:
             self.partial.unlink(missing_ok=True)
+        return file_identity(self.dst) if self.key is not None else None
 
     def close(self):
         if self.io:

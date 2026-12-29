@@ -26,6 +26,10 @@ def sql(home, name, query, *args):
 
 def fixture(home):
     home.mkdir()
+    # Keep projectless workspaces inside the disposable test profile.
+    (home / "config.toml").write_text(
+        "projectlessWorkspaceRoot = " + json.dumps(str(home / "workspaces")), encoding="utf8"
+    )
     for name, version in ((chat.STATE, 64), (chat.HISTORY, 10)):
         sql(home, name, "CREATE TABLE _sqlx_migrations(version int,success int)")
         sql(home, name, "INSERT INTO _sqlx_migrations VALUES(?,1)", version)

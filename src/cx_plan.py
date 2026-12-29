@@ -3,13 +3,13 @@
 import time
 import uuid
 from collections import defaultdict
-from datetime import datetime
+from datetime import UTC, datetime
 
 import core as c
 import cx_names
 import cx_transfer
 import journal
-from cx_chats import ensure, match, project_hash, same_history, update_order, valid_id
+from cx_chats import DAYS, ensure, match, project_hash, same_history, update_order, valid_id
 from cx_store import filetype, skill_allowed
 from file_changes import checkpoint
 from network_info import Rate
@@ -72,11 +72,61 @@ def metadata_job(side, uid, src, dst, digests, *, move=False, rename=False):
     return job
 
 
+def older_changes(inv):
+    a, b = (inv[s].get("older", {}) for s in OTHER)
+    return {uid for uid in a.keys() & b.keys() if a[uid] != b[uid]}
+
+
+def older_choices(uid, pair, inv, digests, prior, prior_name, now):
+    """An old message timestamp cannot decide a sidebar edit. Never offer body transfer."""
+    x, y = pair[D], pair[L]
+    moved = x["project"].casefold() != y["project"].casefold()
+    renamed = x["name"] != y["name"]
+    project = None
+    if moved and prior in {project_hash(i["project"]) for i in pair.values()}:
+        project = project_side(x, y, prior, 0)
+    name = None
+    if renamed:
+        name = cx_names.direction(x, y, prior_name)
+        if name and not prior_name:
+            stamp = pair[name]["named_at"]
+            cutoff = datetime.fromtimestamp(now - DAYS * 86400, UTC).isoformat(
+                timespec="microseconds"
+            )
+            if not stamp or stamp < cutoff:
+                name = None
+    options = {}
+    for p in list(OTHER) if moved and not project else [project]:
+        if p:
+            try:
+                match(pair[p]["project"], inv[OTHER[p]]["projects"])
+            except ValueError:
+                continue
+        for n in list(OTHER) if renamed and not name else [name]:
+            side = p or n
+            if not side:
+                continue
+            job = metadata_job(
+                side, uid, pair[side], pair[OTHER[side]], digests, move=moved, rename=n == side
+            )
+            job["older_pair"] = True
+            if n and n != side:
+                job.update(rename_source=True, project_only=False)
+            fields = []
+            if p:
+                fields.append(LABEL[p] + "归属")
+            if n:
+                fields.append(LABEL[n] + "名称")
+            options["用" + "、".join(fields)] = [job]
+    return options, bool((moved and not project) or (renamed and not name))
+
+
 def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
     ensure(inv[D]["schema"] == inv[L]["schema"], "两端 Codex 数据库结构不一致")
     rows = {s: inv[s]["rows"].copy() for s in OTHER}
     ids = {s: set(inv[s]["ids"]) for s in OTHER}
-    keys = set(rows[D]) | set(rows[L])
+    older = older_changes(inv)
+    keys = set(rows[D]) | set(rows[L]) | older
     keys.difference_update(inv[D].get("kept", ()))
     # Older releases generated a separate ID for each copy. Leave those copies local.
     mirrors = {twin_id(uid, side) for side in OTHER for uid in ids[side] if valid_id(uid)}
@@ -93,7 +143,7 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
         other = OTHER[side]
         x, y = rows[side][uid], rows[other].get(uid)
 
-        def line(status, job=None, tip="", *, options=None, names=""):
+        def line(status, job=None, tip="", *, options=None, names="", choose=False):
             choices = options or {}
             if job and not options:
                 source = job["side"]
@@ -113,12 +163,12 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
                     choices,
                     group or "无项目",
                     max(x["date"], y["date"] if y else 0),
-                    checked=len(choices) == 1,
+                    checked=len(choices) == 1 and not choose,
                     tip="\n".join([tip or status, *times]),
                 )
             )
 
-        if not y and uid in ids[other]:
+        if not y and (uid in ids[other] or uid in older):
             # Archived, child and attached threads are never reintroduced.
             return
         if x["reason"] or (y and y["reason"]):
@@ -132,6 +182,34 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
             return line("对话账号不匹配")
 
         # Both devices have this ID. Resolve membership independently of content.
+        left = nodes[D].cx_probe(uid, x, uid, None, True)
+        right = nodes[L].cx_probe(uid, y, uid, None, True)
+        n1, h1 = left[:2]
+        n2, h2 = right[:2]
+        digests = {D: h1, L: h2}
+        identical = same_history(x, y, left, right)
+        if uid in older:
+            if x["project"].casefold() == y["project"].casefold() and x["name"] == y["name"]:
+                return
+            pair = {D: x, L: y}
+            options, choose = older_choices(
+                uid, pair, inv, digests, prior.get(uid), prior_names.get(uid), now
+            )
+            if not options:
+                return line("接收端缺少同名项目或项目重名")
+            tips = ["只核对旧对话的名称和项目归属，两端正文各自保留。"]
+            for device, info in pair.items():
+                tips.append(
+                    LABEL[device] + " · " + (info["project"] or "无项目") + " · " + info["title"]
+                )
+            title = x["title"] if x["name"] == y["name"] else x["title"] + " / " + y["title"]
+            return line(
+                "旧对话，请选方向" if choose else "旧对话 · 仅更新信息",
+                tip="\n".join(tips),
+                options=options,
+                names=title,
+                choose=choose,
+            )
         order = update_order(x, y)
         moved = x["project"].casefold() != y["project"].casefold()
         if moved:
@@ -145,13 +223,8 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
         renamed = x["name"] != y["name"]
         if not renamed and same_names is not None:
             same_names[uid] = cx_names.fingerprint(x)
-        left = nodes[D].cx_probe(uid, x, uid, None, True)
-        right = nodes[L].cx_probe(uid, y, uid, None, True)
-        n1, h1 = left[:2]
-        n2, h2 = right[:2]
-        digests = {D: h1, L: h2}
         job = None
-        if same_history(x, y, left, right):
+        if identical:
             if not moved and not renamed:
                 return
             status = move if moved else ""
@@ -257,6 +330,8 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
         return max(rows[s].get(uid, {}).get("date", 0) for s in OTHER)
 
     for uid in sorted(keys - mirrors, key=recent, reverse=True):
+        if uid not in rows[D] and uid not in rows[L]:
+            continue
         side = D if uid in rows[D] else L
         try:
             ensure(valid_id(uid), "不支持的会话编号")
@@ -341,7 +416,7 @@ def scan(session, flags, mem_source=""):
     same_projects = {}
     same_names = {}
     if "chats" in flags:
-        session.note("核对最近 14 天对话、名称、项目和更新时间")
+        session.note("核对近 14 天对话及两端已有旧对话的名称和项目")
         rows += chat_plan(nodes, inv, session.note, now, same_projects, same_names)
     add, same = preferences_plan(inv, nodes[D].cx_prior())
     rows.extend(add)

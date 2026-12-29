@@ -268,7 +268,7 @@ class ManualDialog(QDialog):
         tips = {
             "files": scope
             + "    ·    仅保留会删除另一端的副本，之后不再自动补回。可指定旧版覆盖新版。",
-            "chats": "近 14 天主对话    ·    仅保留按对话 ID 生效，改名、移动项目或续聊后仍然有效。",
+            "chats": "近 14 天主对话    ·    两端已有的旧对话只更新名称和项目    ·    单端保留按对话 ID 生效",
             "folders": scope
             + "    ·    操作包含全部子目录和文件。单端保留也适用于以后新增的文件。",
             "rules": "恢复双向同步只解除规则。下次扫描时重新比较，确认同步后才会补回副本。",
@@ -375,6 +375,8 @@ class ManualDialog(QDialog):
             if row.get("project_only")
             else ""
         )
+        if row.get("older_pair"):
+            prefix = "旧对话 · " + prefix
         name = (prefix + " · " if prefix else "") + row["title"]
         item = QTreeWidgetItem(root, [name, *values, ""])
         item.setCheckState(0, Qt.Unchecked)
@@ -425,15 +427,16 @@ class ManualDialog(QDialog):
         pick.addItem("选择操作", "")
         for code in row["copies"]:
             pick.addItem(manual.caption(code), code)
-        if not row.get("held"):
-            for side in row["meta"]:
-                pick.addItem(manual.caption("keep_" + side), "keep_" + side)
-        if len(row["meta"]) == 2:
-            code = manual.BOTH
-        else:
-            code = "drop_" + next(iter(row["meta"]))
-        pick.addItem(manual.caption(code), code)
-        pick.setItemData(pick.count() - 1, QColor("#" + tone(5)[0]), Qt.ForegroundRole)
+        if not row.get("older_pair"):
+            if not row.get("held"):
+                for side in row["meta"]:
+                    pick.addItem(manual.caption("keep_" + side), "keep_" + side)
+            if len(row["meta"]) == 2:
+                code = manual.BOTH
+            else:
+                code = "drop_" + next(iter(row["meta"]))
+            pick.addItem(manual.caption(code), code)
+            pick.setItemData(pick.count() - 1, QColor("#" + tone(5)[0]), Qt.ForegroundRole)
         pick.setCurrentIndex(pick.findData(code_before))
         with QSignalBlocker(self.tree):
             item.setText(3, "")
@@ -599,7 +602,11 @@ class ManualDialog(QDialog):
                 )
             if any(a == manual.BOTH for a in choices.values()):
                 msg.append("两端删除会永久删除两台设备上的所选内容。")
-            if any(a in LABEL for a in choices.values()):
+            if any(snap["rows"][k].get("older_pair") for k in choices):
+                msg.append("旧对话只改名称和项目，两边的聊天正文各自保留。")
+            if any(
+                a in LABEL and not snap["rows"][k].get("older_pair") for k, a in choices.items()
+            ):
                 msg.append("按指定来源覆盖，即使旧版本也会生效。")
             if deletes or any(a in LABEL for a in choices.values()):
                 msg.append("覆盖和删除均不留备份。")

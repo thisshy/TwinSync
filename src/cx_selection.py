@@ -221,7 +221,7 @@ class Selection(QWidget):
         with QSignalBlocker(self.tree):
             for i, row in enumerate(self.rows):
                 direction = self.actions[i] or ("待选方向" if row["choices"] else "跳过")
-                if direction.startswith("用") and direction.endswith("名称"):
+                if direction.startswith("用") and direction.endswith(("名称", "归属")):
                     source = row["choices"][direction][0]["side"]
                     direction = "台式机 → 笔记本" if source == "desktop" else "笔记本 → 台式机"
                 match = (

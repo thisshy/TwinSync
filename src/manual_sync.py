@@ -125,15 +125,21 @@ def folder_rows(p):
     return rows
 
 
-def chat_rows(session, only=None, include_equal=False, details=None):
+def chat_rows(session, only=None, include_equal=False, details=None, verify=()):
     nodes = session.nodes
     now = int(time.time())
     inv = {s: nodes[s].cx_scan(["chats"], now) for s in PEER}
     ensure(inv[D]["schema"] == inv[L]["schema"], "两端 Codex 数据库结构不一致")
     ids = {s: set(inv[s]["ids"]) for s in PEER}
     rows = {s: dict(inv[s]["rows"]) for s in PEER}
-    keys = set(rows[D]) | set(rows[L])
+    older = cx.older_changes(inv)
     held = set(inv[D].get("kept", ()))
+    older.difference_update(held)
+    recent = set(rows[D]) | set(rows[L])
+    # A successful metadata update can leave no differing row in the default view.
+    # Request positive evidence for each reviewed ID, even across the 14-day boundary.
+    extra = (set(verify) & (ids[D] | ids[L])) - recent
+    keys = recent | older | extra
     if only is not None:
         keys.intersection_update(only)
     for s in PEER:
@@ -174,12 +180,22 @@ def chat_rows(session, only=None, include_equal=False, details=None):
                     raise
                 except (OSError, ValueError, RuntimeError) as error:
                     problems.append(f"{LABEL[side]} · 核验失败，{str(error)[:150]}")
+        pair = len(infos) == 2
+        identical = False
+        if pair and not problems:
+            try:
+                identical = ch.same_history(infos[D], infos[L], probes[D], probes[L])
+            except ValueError as error:
+                problems.append(str(error))
+        if uid in older and not pair:
+            problems.append("旧对话已发生变化，请重扫")
         if problems:
             skipped += 1
             if details is not None:
                 display = max(infos.values(), key=lambda r: r["date"], default={})
                 details.append(
                     dict(
+                        uid=uid,
                         title=display.get("title") or "未命名对话",
                         project=display.get("project") or "无项目",
                         reason=" / ".join(problems),
@@ -187,12 +203,12 @@ def chat_rows(session, only=None, include_equal=False, details=None):
                 )
             continue
         digests = {s: p[1] for s, p in probes.items()}
-        pair = len(infos) == 2
-        identical = pair and ch.same_history(infos[D], infos[L], probes[D], probes[L])
+        old_pair = uid not in recent
+        metadata = identical or (old_pair and pair)
         moved = pair and infos[D]["project"].casefold() != infos[L]["project"].casefold()
         renamed = pair and infos[D]["name"] != infos[L]["name"]
-        same = identical and not moved and not renamed
-        if same and not include_equal:
+        same = metadata and not moved and not renamed
+        if same and uid not in verify and (old_pair or not include_equal):
             continue
         copies = {}
         for s, info in infos.items():
@@ -202,10 +218,12 @@ def chat_rows(session, only=None, include_equal=False, details=None):
             except ValueError:
                 continue
             job = cx.chat_job(s, uid, info, infos.get(other))
-            if identical:
+            if metadata:
                 job = cx.metadata_job(
                     s, uid, info, infos[other], digests, move=moved, rename=renamed
                 )
+                if old_pair:
+                    job["older_pair"] = True
             elif len(infos) == 2:
                 job.update(
                     manual_from=s,
@@ -214,7 +232,7 @@ def chat_rows(session, only=None, include_equal=False, details=None):
                     project=info["project"],
                 )
             copies[s] = job
-        if same or uid in held:
+        if same or uid in held or (old_pair and not pair):
             copies = {}
 
         title = " / ".join(
@@ -225,9 +243,10 @@ def chat_rows(session, only=None, include_equal=False, details=None):
             meta=infos,
             copies=copies,
             hashes=digests,
-            project_only=identical and moved and not renamed,
-            name_only=identical and renamed and not moved,
-            name_and_project=identical and renamed and moved,
+            project_only=metadata and moved and not renamed,
+            name_only=metadata and renamed and not moved,
+            name_and_project=metadata and renamed and moved,
+            older_pair=old_pair,
             same=same,
             held=uid in held,
         )
@@ -245,7 +264,7 @@ def save_rules(session, before, after):
         getattr(node, "set_rules", node.cx_edit_rules)(before, after)
 
 
-def scan(session, kind, scope, only=None, include_equal=False):
+def scan(session, kind, scope, only=None, include_equal=False, *, verify=()):
     ensure(set(session.nodes) == set(PEER), "手动同步需要两台电脑都在线")
     ensure(kind in ("files", "folders", "chats", "rules"), "未知同步类型")
     data = dict(kind=kind, scope=list(scope), include_equal=include_equal)
@@ -271,9 +290,9 @@ def scan(session, kind, scope, only=None, include_equal=False):
             ) - len(rows)
         data.update(plan=p, rows=rows, skipped=extra + len(p.get("blocked", ())))
     else:
-        session.note("核对最近 14 天的主对话、名称和项目归属…")
+        session.note("核对近 14 天主对话及两端已有旧对话的名称和项目…")
         data["skip_details"] = []
-        rows, skipped = chat_rows(session, only, include_equal, data["skip_details"])
+        rows, skipped = chat_rows(session, only, include_equal, data["skip_details"], verify)
         data.update(rows=rows, skipped=skipped)
     return data
 
@@ -295,6 +314,11 @@ def validate(snapshot, choices):
         ensure(row, "选择与本次预览不符")
         if snapshot["kind"] == "rules":
             ensure(a == RESTORE, "请选择恢复双向同步")
+        elif row.get("older_pair"):
+            ensure(
+                a in row["copies"] and row["copies"][a].get("metadata_only"),
+                "旧对话仅可更新名称和项目，不能覆盖正文、保留单端或删除",
+            )
         else:
             ensure(
                 a in row["copies"]
@@ -320,6 +344,8 @@ def details(snapshot, choices):
         name = row["title"]
         if snapshot["kind"] == "chats":
             name += " · " + k[-8:]
+        if row.get("older_pair"):
+            name += " · 旧对话只更新名称和项目"
         lines.append(caption(a) + " · " + name)
         for side in targets(row, a):
             prefix = LABEL[side] + " · "
@@ -395,6 +421,58 @@ def remove_or_keep(session, kind, key, row, action, ids, log):
             session.nodes[D].forget_path(key, kind == "folders")
 
 
+def verify_chats(session, before, choices, after):
+    """Missing or skipped rows are not evidence of a successful copy or deletion."""
+    skipped = {item["uid"]: item["reason"] for item in after["skip_details"]}
+    for uid, action in choices.items():
+        prior = before[uid]
+        row = after["rows"].get(uid)
+        error = "操作已执行，复查未确认，请重扫 · " + prior["title"]
+        if uid in skipped:
+            raise ValueError(error + " · " + skipped[uid])
+        if action in PEER:
+            job = prior["copies"][action]
+            source = job["src"]
+            expected = (
+                prior["hashes"]
+                if job.get("metadata_only")
+                else dict.fromkeys(PEER, prior["hashes"][action])
+            )
+            ensure(
+                row
+                and row["same"]
+                and row["hashes"] == expected
+                and not row["held"]
+                and all(
+                    info["owner"] == source["owner"]
+                    and info["name"] == source["name"]
+                    and info["project"].casefold() == source["project"].casefold()
+                    and info["turn_ids"]
+                    == (prior["meta"][s] if job.get("metadata_only") else source)["turn_ids"]
+                    for s, info in row["meta"].items()
+                ),
+                error,
+            )
+        else:
+            keep = owner(prior, action)
+            for side in PEER:
+                if side == keep:
+                    ensure(
+                        row
+                        and row["held"]
+                        and row["meta"] == {keep: prior["meta"][keep]}
+                        and row["hashes"] == {keep: prior["hashes"][keep]},
+                        error,
+                    )
+                else:
+                    try:
+                        session.nodes[side].cx_check_absent(uid)
+                    except (ValueError, RuntimeError) as exc:
+                        raise ValueError(error + " · " + str(exc)) from exc
+        if row and (row.get("older_pair") or (row["same"] and not after["include_equal"])):
+            after["rows"].pop(uid)
+
+
 def execute(session, snapshot, choices, wait, cancel, notify):
     validate(snapshot, choices)
     kind, scope = snapshot["kind"], snapshot["scope"]
@@ -456,13 +534,22 @@ def execute(session, snapshot, choices, wait, cancel, notify):
             if copies or len(updates) > 1:
                 ids[k] = preflight(session, kind, k, rows[k], a)
             remove_or_keep(session, kind, k, rows[k], a, ids[k], log)
-    session.note("正在复查…")
-    after = scan(session, kind, scope, include_equal=show)
-    for k, a in choices.items():
-        row = after["rows"].get(k)
-        if a in PEER:
-            ensure(not row or row.get("same"), "复查时仍有差异，请重扫 · " + rows[k]["title"])
+        session.note("正在复查…")
+        after = scan(session, kind, scope, include_equal=show, verify=choices)
+        if kind == "chats":
+            try:
+                verify_chats(session, rows, choices, after)
+            except (ValueError, RuntimeError, OSError):
+                log.add("聊天复查", "部分操作未确认，请重扫", "", "失败")
+                raise
         else:
-            for side in targets(rows[k], a):
-                ensure(not row or side not in row["meta"], "删除尚未确认，请重新扫描")
-    return after
+            for k, a in choices.items():
+                row = after["rows"].get(k)
+                if a in PEER:
+                    ensure(
+                        not row or row.get("same"), "复查时仍有差异，请重扫 · " + rows[k]["title"]
+                    )
+                else:
+                    for side in targets(rows[k], a):
+                        ensure(not row or side not in row["meta"], "删除尚未确认，请重新扫描")
+        return after

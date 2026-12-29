@@ -78,7 +78,7 @@ class CodexDialog(QDialog):
         hint = label(
             "当前目录范围内的文件与 Git 仓库，加上所选 Codex 内容。双向核对后再确认。"
             if switch
-            else "任一端近 14 天更新的主对话    ·    不含归档和子对话    ·    同步名称和项目归属",
+            else "近 14 天主对话    ·    两端已有的旧对话只更新名称和项目    ·    排除归档和子对话",
             "small",
         )
         hint.setWordWrap(True)
@@ -469,7 +469,12 @@ class CodexDialog(QDialog):
         deletes = fc.deletion_list(p, [k for k, v in actions.items() if v == "remove"]) if p else []
         for i, row, selected in picks:
             action = self.selection.actions[i]
-            if selected[0].get("rename") or selected[0].get("rename_source"):
+            if selected[0].get("older_pair"):
+                job = selected[0]
+                kept = job["dst"] if job.get("rename_source") else job["src"]
+                target = job.get("project", kept["project"]) or "无项目"
+                action += "（仅更新旧对话信息，保留「" + kept["title"] + "」 · " + target + "）"
+            elif selected[0].get("rename") or selected[0].get("rename_source"):
                 job = selected[0]
                 kept = job["dst"] if job.get("rename_source") else job["src"]
                 action = LABEL[job["side"]] + " → " + LABEL[cx.OTHER[job["side"]]]

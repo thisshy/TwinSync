@@ -165,7 +165,9 @@ class Session:
             keeps = nodes["desktop"].get_rules()
             with ThreadPoolExecutor(2) as pool:
                 jobs = {
-                    side: pool.submit(n.file_scan, list(folders), retain.watch(keeps, side))
+                    side: pool.submit(
+                        n.file_scan, list(folders), retain.watch(keeps, side), not selection
+                    )
                     for side, n in nodes.items()
                 }
                 scans = {side: j.result() for side, j in jobs.items()}
@@ -194,6 +196,7 @@ class Session:
                         for k in sorted(set(scans[s]["dirs"]) - set(scans[t]["dirs"]))
                         if k not in base
                     ]
+                fc.guard_deletions(plan, nodes, scans)
                 fc.classify(plan, nodes)
         return plan
 
@@ -335,7 +338,7 @@ class Session:
                 dst = "laptop" if src == "desktop" else "desktop"
                 direction = journal.TO[src]
                 info = files[src][key]
-                copy(
+                received = copy(
                     self.nodes[src],
                     self.nodes[dst],
                     key,
@@ -346,6 +349,7 @@ class Session:
                 )
                 updates[key] = c.comparable(info)
                 db.base_put(updates)
+                fc.confirm_copies(self.nodes, {key: (src, info, received)})
                 label = "保留两份" if method == "both" else "采用" + LABEL[src]
                 if method == "restore":
                     label = "恢复至" + LABEL[dst]
@@ -440,7 +444,7 @@ class Session:
                         f"传输 {i + 1}/{len(transfers)} · {LABEL[side]} → {LABEL[fc.PEER[side]]} · {key}"
                     )
                     try:
-                        copy(
+                        received = copy(
                             self.nodes[side],
                             self.nodes[dst],
                             key,
@@ -448,11 +452,10 @@ class Session:
                             files[dst].get(key),
                             progress=progress,
                         )
-                        done[key] = c.comparable(info)
+                        done[key] = (side, info, received)
                         ok += 1
                         if len(done) >= 40:
-                            db.base_put(done)
-                            done.clear()
+                            fc.record_copies(self.nodes, done)
                         log.add("文件复制", key, journal.TO[side])
                     except fc.StopRequested:
                         raise
@@ -465,7 +468,7 @@ class Session:
                         finished += info[1]
             finally:
                 if done:
-                    db.base_put(done)
+                    fc.record_copies(self.nodes, done)
 
         def send_update(old, new, side, src, dst):
             nonlocal finished, ok
@@ -473,7 +476,7 @@ class Session:
                 f"传输 {ok + 1}/{len(transfers)} · {LABEL[side]} → {LABEL[fc.PEER[side]]} · {new}"
             )
             self.nodes[side].verify_move(old, new, src)
-            copy(
+            received = copy(
                 self.nodes[side],
                 self.nodes[fc.PEER[side]],
                 new,
@@ -484,6 +487,7 @@ class Session:
             )
             finished += src[1]
             ok += 1
+            return received
 
         changes = fc.apply_changes(self, plan, log, failed, send_update)
         result.append(f"文件传输 {ok} 项 · 冲突保留 {len(plan['conf'])} 项" + changes)

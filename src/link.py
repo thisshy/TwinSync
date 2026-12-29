@@ -139,9 +139,8 @@ def copy(a, b, key, info, old=None, to_key=None, strict_time=False, progress=Non
             a.check_source()
         if moved_from:
             a.verify_move(moved_from[0], key, info)
-            b.finish(moved_from)
-        else:
-            b.finish()
+            return b.finish(moved_from)
+        return b.finish()
     finally:
         try:
             a.close()

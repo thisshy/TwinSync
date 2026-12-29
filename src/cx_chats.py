@@ -361,6 +361,19 @@ def eligible(row, cutoff):
     )
 
 
+def turns_for(db, uid, *, attached=False):
+    table = "history.thread_turns" if attached else "thread_turns"
+    return db.execute(
+        f"SELECT status,turn_id,rollout_ordinal FROM {table} WHERE thread_id=? "
+        "ORDER BY rollout_ordinal DESC,turn_id",
+        (uid,),
+    ).fetchall()
+
+
+def turn_fingerprint(turns):
+    return hashlib.sha256(repr([tuple(t) for t in turns]).encode()).hexdigest()
+
+
 def describe(home, row, hist, ui, pm, now, index):
     uid = row["id"]
     name = ((row["name"] or row["title"] or "").strip() or "未命名对话").splitlines()[0][:140]
@@ -368,10 +381,7 @@ def describe(home, row, hist, ui, pm, now, index):
     try:
         result["project"] = membership(row, ui, pm)
         ensure(row["history_mode"] == "paginated", "当前会话格式不支持")
-        turns = hist.execute(
-            "SELECT status,turn_id FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC",
-            (uid,),
-        ).fetchall()
+        turns = turns_for(hist, uid)
         result["count"] = len(turns)
         ensure(
             turns and turns[0][0] in ("completed", "interrupted", "failed"),
@@ -386,9 +396,10 @@ def describe(home, row, hist, ui, pm, now, index):
         ensure(not first.get("history_base"), "依赖其他对话的分支暂不单独迁移")
         result.update(
             **cx_names.metadata(row, ui, index),
-            turn_ids=hashlib.sha256(repr([tuple(t) for t in turns]).encode()).hexdigest(),
+            turn_ids=turn_fingerprint(turns),
             stamp=[row["updated_at_ms"], st.st_size, st.st_mtime_ns],
             bytes=st.st_size,
+            cwd_hash=hashlib.sha256((row["cwd"] or "").encode()).hexdigest(),
             owner=identity(row["creator_user_id"], row["creator_account_id"]),
         )
     except (OSError, ValueError, KeyError, zstd.ZstdError) as exc:
@@ -397,7 +408,8 @@ def describe(home, row, hist, ui, pm, now, index):
 
 
 def catalog(home, now, requested=None):
-    # Start with recent threads. Only look up older IDs explicitly present on the other side.
+    # For older threads, exchange only metadata fingerprints until both devices
+    # report the same ID with differing names or project memberships.
     with (
         closing(ro(home, STATE)) as state,
         closing(ro(home, HISTORY)) as hist,
@@ -405,10 +417,13 @@ def catalog(home, now, requested=None):
     ):
         schema = compatible(state, hist)
         ui = settings(side)
+        ui[LOOSE] = set(ui[LOOSE])
         pm = projects(state, ui)
-        query = """SELECT * FROM threads WHERE archived=0 AND archived_at IS NULL
+        eligible_rows = """ FROM threads WHERE archived=0 AND archived_at IS NULL
                  AND NOT EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=threads.id)"""
+        query = "SELECT *" + eligible_rows
         archived = []
+        older = {}
         if requested is None:
             archived = [
                 r[0]
@@ -418,6 +433,19 @@ def catalog(home, now, requested=None):
             ]
             ids = [r[0] for r in state.execute("SELECT id FROM threads")]
             cutoff = now - DAYS * 86400
+            old_query = (
+                "SELECT id,name,project_id,updated_at,source,thread_source,attached_thread_parent_id,"
+                "agent_role,agent_path,archived,archived_at" + eligible_rows
+            )
+            for row in state.execute(old_query + " AND updated_at<?", (cutoff,)):
+                if not eligible(row, 0):
+                    continue
+                try:
+                    project = membership(row, ui, pm).casefold()
+                except ValueError:
+                    project = None
+                fields = [row["name"] or None, project]
+                older[row["id"]] = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
             records = state.execute(
                 query + " AND updated_at>=? ORDER BY updated_at DESC", (cutoff,)
             )
@@ -433,6 +461,7 @@ def catalog(home, now, requested=None):
         return dict(
             rows=rows,
             archived=archived,
+            older=older,
             ids=ids,
             projects=pm,
             schema=schema,
@@ -547,7 +576,13 @@ def probe(home, uid, expected, canonical, limit=None, compare=False):
 
 
 def same_history(a, b, left, right):
-    return left[1] == right[1] or (left[2] == right[2] and a["turn_ids"] == b["turn_ids"])
+    if left[1] != right[1] and left[2] != right[2]:
+        return False
+    ensure(
+        a["turn_ids"] == b["turn_ids"] and a["count"] == b["count"],
+        "聊天文件一致，但数据库轮次索引不同，已跳过。请在两端核对后重扫",
+    )
+    return True
 
 
 def data_rows(home, uid):
@@ -602,12 +637,33 @@ def export_chat(home, job, z):
     single(home, uid, job["src"], allow_old=manual_pair(job))
 
 
+def project_cwd(project, current=""):
+    """Choose a directory on the receiving device, never the sender's absolute path."""
+    paths = project.get("roots")
+    ensure(isinstance(paths, list) and paths, "本机项目缺少工作目录，已跳过")
+    ensure(all(isinstance(p, str) and p for p in paths), "本机项目目录无效")
+    roots = {clean_path(p) for p in paths}
+    ensure(all(p.is_absolute() and not p.drive.startswith("\\") for p in roots), "本机项目目录无效")
+    if len(roots) > 1:
+        here = clean_path(current or "")
+        roots = {p for p in roots if here.is_relative_to(p)}
+        ensure(len(roots) == 1, "本机项目有多个工作目录，无法确定目标，已跳过")
+    chosen = roots.pop()
+    ensure(chosen.is_dir(), "本机项目目录不存在，已跳过")
+    return str(chosen)
+
+
+def moved_cwd(home, uid, row, project):
+    if project:
+        return project_cwd(project, row["cwd"])
+    # Moving out of a project must not leave the previous project's directory active.
+    return local_cwd(home, uid, {"cwd": ""}, None)
+
+
 def local_cwd(root, uid, h, project):
     # Only map the active workspace. Keep absolute references in old messages unchanged.
-    if project and project["roots"]:
-        chosen = clean_path(project["roots"][0])
-        ensure(chosen.is_dir(), "本机项目目录不存在")
-        return str(chosen)
+    if project:
+        return project_cwd(project)
     original = h["cwd"].replace("%USERPROFILE%", str(Path.home()))
     p = clean_path(original)
     if p.is_absolute() and not p.drive.startswith("\\") and p.is_dir():
@@ -660,7 +716,15 @@ def check_target(conn, row, expected, ui, pm):
         ).fetchone(),
         "目标对话已变化",
     )
+    ensure(
+        turn_fingerprint(turns_for(conn, row["id"], attached=True)) == expected["turn_ids"],
+        "目标轮次索引已变化，请重扫",
+    )
     ensure(membership(row, ui, pm) == expected["project"], "目标项目已变化")
+    ensure(
+        hashlib.sha256((row["cwd"] or "").encode()).hexdigest() == expected["cwd_hash"],
+        "目标工作目录已变化，请重扫",
+    )
     ensure((row["name"] or None) == expected["name"], "目标对话名称已变化")
     ensure(
         ((row["creator_account_id"], row["id"]) in ui["marked_names"]) == expected["manual_name"],
@@ -680,7 +744,16 @@ def set_metadata(home, job, source=False):
         and src["schema"] == dst["schema"],
         "对话编号、账号或结构不匹配",
     )
-    ensure(max(src["date"], dst["date"]) >= int(time.time()) - DAYS * 86400, "对话已超出两周")
+    ensure(
+        max(src["date"], dst["date"]) >= int(time.time()) - DAYS * 86400
+        or (
+            job.get("metadata_only")
+            and job.get("older_pair")
+            and not job.get("fork")
+            and not job.get("offset")
+        ),
+        "对话已超出两周",
+    )
     expected, other = (src, dst) if source else (dst, src)
     digest = job["src_digest" if source else "dst_digest"]
     move = (
@@ -703,9 +776,10 @@ def set_metadata(home, job, source=False):
             name = other["project"]
             ensure(name == job["project"], "项目方向已变化")
             key = match(name, pm)
+            cwd = moved_cwd(home, uid, row, pm.get(key))
             conn.execute(
-                "UPDATE threads SET project_id=? WHERE id=?",
-                (pm[key]["server"] if key else None, uid),
+                "UPDATE threads SET project_id=?,cwd=? WHERE id=?",
+                (pm[key]["server"] if key else None, cwd, uid),
             )
             assign_project(conn, ui, uid, key)
         if rename:
@@ -720,6 +794,8 @@ def set_metadata(home, job, source=False):
             == (other if move else expected)["project"].casefold(),
             "侧栏项目核对失败",
         )
+        if move:
+            ensure(updated["cwd"] == cwd, "工作目录核对失败")
         with cx_names.index_update(home, uid, other if rename else None):
             require_idle()
             conn.commit()
@@ -840,6 +916,8 @@ def import_chat(home, job, z):
                         "creator_account_id",
                     ):
                         h[col] = old[col]
+                    if name.casefold() != job["dst"]["project"].casefold():
+                        h["cwd"] = moved_cwd(home, uid, old, pm.get(key))
                 else:
                     h.update(
                         cwd=local_cwd(home, uid, h, pm.get(key)),
@@ -878,8 +956,10 @@ def import_chat(home, job, z):
                     cx_names.set_marker(conn, h, ui, job["src"]["manual_name"])
                 if not old or name.casefold() != job["dst"]["project"].casefold():
                     assign_project(conn, ui, uid, key)
+                saved = conn.execute("SELECT * FROM threads WHERE id=?", (uid,)).fetchone()
+                ensure(saved and saved["cwd"] == h["cwd"], "工作目录核对失败")
                 ensure(
-                    membership(h, settings(conn, "sidebar."), pm).casefold() == name.casefold(),
+                    membership(saved, settings(conn, "sidebar."), pm).casefold() == name.casefold(),
                     "侧栏项目核对失败",
                 )
                 require_idle()
