@@ -1,18 +1,17 @@
-"""A short-lived, manual-only QingLi endpoint. Never started by a worker or at boot."""
+"""Manual exchanges in the existing QingLi dialog. No standalone listener."""
 
-import hmac
 import ipaddress
 import json
 import re
-import secrets
+import select
 import socket
 import struct
 import threading
 import time
 
+from qingli_phone_identity import TAILNET
 from qingli_store import CHANGED, _unique, require
 
-TAILNET = ipaddress.ip_network("100.64.0.0/10")
 PORT = 42651
 MAX_PACKET = 24 * 1024 * 1024
 TOKEN = re.compile("[0-9a-fA-F]{64}")
@@ -55,7 +54,7 @@ def valid_stamp(value):
 
 
 class PhoneSession:
-    """One dialog, one adapter, one paired phone. Nothing runs after close."""
+    """One dialog, one adapter, one authorized phone. Nothing runs after close."""
 
     def __init__(self, identity, store, notify):
         self.identity = identity
@@ -65,18 +64,16 @@ class PhoneSession:
         self.listener = None
         self.current = None
         self.worker = None
-        self.ticket = None
-        self.code = None
         self.deadline = 0.0
         self.observed = None
 
-    def start(self, name, ip):
+    def start(self, ip):
         require(ipaddress.ip_address(ip) in TAILNET, "请先连接 Tailscale")
-        self._open(name, ip, ip, PORT, TAILNET)
+        require(self.identity.device, "请先选择手机")
+        self._open(ip, PORT)
 
-    def _open(self, name, bind, advertised, port, network):
+    def _open(self, bind, port):
         require(self.listener is None)
-        self.network = network
         self.tls = self.identity.context()
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -85,11 +82,6 @@ class PhoneSession:
             self.listener.listen(4)
             self.listener.settimeout(0.25)
             self.deadline = time.monotonic() + 300
-            if not self.identity.paired:
-                self.ticket = secrets.token_hex(32).upper()
-                self.code = self.identity.invite(
-                    name, advertised, self.ticket, int(time.time()) + 300
-                )
             self.worker = threading.Thread(target=self._run, name="QingLiPhone", daemon=True)
             self.worker.start()
         except Exception:
@@ -101,7 +93,7 @@ class PhoneSession:
 
     def close(self):
         self.stopped.set()
-        self.ticket = self.code = self.observed = None
+        self.observed = None
         if self.listener is not None:
             self.listener.close()
         stream = self.current
@@ -110,6 +102,7 @@ class PhoneSession:
                 stream.shutdown(socket.SHUT_RDWR)
             except (OSError, ValueError):
                 pass
+            stream.close()
         if self.worker and self.worker.is_alive() and self.worker is not threading.current_thread():
             self.worker.join(4)
 
@@ -123,22 +116,28 @@ class PhoneSession:
                 except OSError:
                     break
                 with sock:
-                    if ipaddress.ip_address(peer) not in self.network:
-                        continue
-                    if self.ticket is None and self.identity.state["address"] != peer:
+                    if not self.identity.device or self.identity.device["address"] != peer:
                         continue
                     try:
+                        # An idle TCP connection must not delay closing the dialog.
+                        until = time.monotonic() + 3
+                        while self.active() and time.monotonic() < until:
+                            if select.select([sock], [], [], 0.1)[0]:
+                                break
+                        else:
+                            continue
                         with self.tls.wrap_socket(
                             sock, server_side=True, do_handshake_on_connect=False
                         ) as stream:
                             self.current = stream
                             if not self.active():
                                 break
-                            stream.settimeout(8)
+                            stream.settimeout(3)
                             stream.do_handshake()
+                            stream.settimeout(8)
                             self._serve(stream, peer)
                     except (EOFError, ValueError, TypeError, OSError, RecursionError):
-                        # Do not log connection parameters, QR codes or calendar contents.
+                        # Do not log connection details or calendar contents.
                         pass
                     finally:
                         self.current = None
@@ -146,7 +145,6 @@ class PhoneSession:
             self.listener.close()
             if not self.stopped.is_set():
                 self.stopped.set()
-                self.ticket = self.code = None
                 self.notify("expired")
 
     def _serve(self, stream, peer):
@@ -157,14 +155,14 @@ class PhoneSession:
         if not self.active() or not isinstance(token, str) or not TOKEN.fullmatch(token):
             send(stream, {"Status": "denied"})
             return
-        if action == "pair" and self.ticket and hmac.compare_digest(self.ticket, token):
-            grant = self.identity.grant(peer)
-            self.ticket = self.code = None
-            send(stream, {"Status": "ok", "Grant": grant})
-            self.notify("paired")
-            return
-        if not self.identity.allows(peer, token) or not valid_stamp(stamp):
+        if (
+            action not in ("read", "write")
+            or not valid_stamp(stamp)
+            or not self.identity.allows(peer, token, first_read=action == "read")
+            or not self.active()
+        ):
             send(stream, {"Status": "denied"})
+            self.notify("denied")
             return
         try:
             if action == "read":

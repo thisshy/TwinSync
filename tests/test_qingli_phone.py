@@ -1,9 +1,8 @@
 """Only synthetic journals, private temporary Windows credentials and loopback sockets."""
 
-import base64
 import hashlib
-import ipaddress
 import json
+import secrets
 import socket
 import ssl
 import struct
@@ -19,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from qingli_calendar import CalendarStore
 from qingli_phone import PhoneSession, receive, send
-from qingli_phone_identity import PhoneIdentity
+from qingli_phone_identity import PhoneIdentity, android_nodes, verified_node
 from qingli_phone_store import PhoneStore
 from qingli_store import FORMAT
 
@@ -67,12 +66,20 @@ class Pairing(unittest.TestCase):
         self.calendar.write_text(json.dumps([self.item]))
         self.stamp = {"Calendar": "9" * 64, "Cycles": None}
 
+        self.device = {"id": "n123", "owner": 20, "address": "127.0.0.1", "name": "Android"}
+        self.node = {
+            "StableID": "n123",
+            "User": 20,
+            "Hostinfo": {"OS": "android"},
+            "Addresses": ["127.0.0.1/32"],
+        }
+        self.lookup = self.enterContext(patch("qingli_phone_identity._tailscale"))
+        self.lookup.return_value = {"Node": self.node, "UserProfile": {"ID": 20}}
+
     def start(self):
-        self.server._open(
-            "电脑", "127.0.0.1", "100.100.20.1", 0, ipaddress.ip_network("127.0.0.0/8")
-        )
+        self.identity.select(self.device)
+        self.server._open("127.0.0.1", 0)
         self.target = self.server.listener.getsockname()
-        return json.loads(base64.b64decode(self.server.code.split(".")[1]))["Peer"]
 
     def ask(self, action, token, stamp=None, changes=None):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -91,41 +98,86 @@ class Pairing(unittest.TestCase):
                     return receive(stream)
                 return reply
 
-    def pair(self):
-        invite = self.start()
-        self.assertEqual(invite["Pin"], self.identity.state["pin"])
-        reply = self.ask("pair", invite["Token"])
-        self.assertEqual(reply["Status"], "ok")
-        return reply["Grant"]
+    def authorize(self):
+        self.start()
+        token = secrets.token_hex(32)
+        self.assertEqual(self.ask("read", token, self.stamp)["Status"], "ok")
+        return token
 
     def test_never_bind_public_or_wildcard(self):
         self.assertIsNone(self.server.listener)
+        with self.assertRaises(ValueError):
+            self.server.start("100.66.4.8")
+        self.identity.select(self.device)
         for ip in ("0.0.0.0", "127.0.0.1", "192.168.1.1", "100.128.1.2"):
             with self.assertRaises(ValueError):
-                self.server.start("测试", ip)
+                self.server.start(ip)
 
-    def test_one_time_qr_and_explicit_forget(self):
-        invite = self.start()
-        self.assertEqual(self.ask("read", invite["Token"], self.stamp)["Status"], "denied")
-        token = self.ask("pair", invite["Token"])["Grant"]
-        self.assertIsNone(self.server.code)
-        self.assertEqual(self.ask("pair", invite["Token"])["Status"], "denied")
+    def test_device_identity_and_installation(self):
+        token = self.authorize()
         self.assertEqual(self.ask("read", "0" * 64, self.stamp)["Status"], "denied")
         self.assertNotIn(token.encode(), self.identity.path.read_bytes())
         second = PhoneIdentity(self.secret)
         self.assertTrue(second.allows("127.0.0.1", token))
         self.assertFalse(second.allows("127.0.0.2", token))
         self.server.close()
-        second.forget()
-        self.assertFalse(PhoneIdentity(self.secret).paired)
+        second.select(None)
+        self.assertFalse(PhoneIdentity(self.secret).device)
         self.assertEqual(list(self.secret.iterdir()), [second.path])
+
+    def test_wrong_node_cannot_claim_first_read(self):
+        self.start()
+        for change in (
+            {"StableID": "reassigned"},
+            {"User": 22},
+            {"Hostinfo": {"OS": "windows"}},
+            {"Tags": ["tag:other"]},
+            {"Addresses": ["100.74.0.1/32"]},
+            {"Expired": True},
+        ):
+            self.lookup.return_value = {
+                "Node": dict(self.node, **change),
+                "UserProfile": {"ID": 20},
+            }
+            self.assertEqual(self.ask("read", "a" * 64, self.stamp)["Status"], "denied")
+            self.assertIsNone(self.identity.state["grant"])
+        self.lookup.side_effect = OSError()
+        self.assertFalse(verified_node(self.device, "127.0.0.1"))
+        self.assertIsNone(self.identity.state["grant"])
+
+    def test_approved_nodes_only(self):
+        phone = {
+            "ID": "phone",
+            "OS": "android",
+            "HostName": "Android",
+            "InNetworkMap": True,
+            "TailscaleIPs": ["100.66.4.8"],
+            "UserID": 20,
+        }
+        peers = [
+            phone,
+            dict(phone, UserID=30),
+            dict(phone, Tags=["other"]),
+            dict(phone, Expired=True),
+            dict(phone, OS="windows"),
+            dict(phone, InNetworkMap=False),
+            dict(phone, ShareeNode=True),
+        ]
+        self.lookup.return_value = {
+            "BackendState": "Running",
+            "Self": {"UserID": 20},
+            "Peer": dict(enumerate(peers)),
+        }
+        self.assertEqual([p["id"] for p in android_nodes()], ["phone"])
+        profile = self.identity.profile("电脑", "100.66.4.9")
+        self.assertEqual(set(profile), {"Name", "Address", "Pin"})
+        self.assertEqual(profile["Pin"], self.identity.state["pin"])
 
     def test_no_session_after_close_or_expiry(self):
         self.start()
         self.server.deadline = time.monotonic() - 1
         self.server.worker.join(2)
         self.assertFalse(self.server.active())
-        self.assertIsNone(self.server.ticket)
         self.assertIn("expired", self.events)
         self.server.close()
         with self.assertRaises(OSError):
@@ -136,10 +188,10 @@ class Pairing(unittest.TestCase):
         with socket.create_connection(self.target, timeout=1):
             self.server.close()
         self.assertFalse(self.server.worker.is_alive())
-        self.assertFalse(self.identity.paired)
+        self.assertIsNone(self.identity.state["grant"])
 
     def test_only_enabled_sections(self):
-        grant = self.pair()
+        grant = self.authorize()
         reply = self.ask("read", grant, self.stamp)
         self.assertEqual(reply["Changes"], {"Calendar": [self.item], "Cycles": None})
         all_sections = dict(self.stamp, Cycles="1" * 64)
@@ -154,7 +206,7 @@ class Pairing(unittest.TestCase):
         )
 
     def test_write_requires_matching_read_and_preserves_deletions(self):
-        grant = self.pair()
+        grant = self.authorize()
         deletion = dict(
             self.item, Revision=str(uuid.uuid4()), Value=None, Parents=[self.item["Revision"]]
         )
@@ -180,7 +232,7 @@ class Pairing(unittest.TestCase):
         self.assertEqual(json.loads(self.calendar.read_bytes()), [self.item])
 
     def test_no_stale_overwrite(self):
-        grant = self.pair()
+        grant = self.authorize()
         stamp = self.ask("read", grant, self.stamp)["Stamp"]
         fresh = [self.item, entry("刚刚修改")]
         self.calendar.write_text(json.dumps(fresh))
@@ -221,5 +273,5 @@ class Pairing(unittest.TestCase):
     def test_construction_does_not_connect(self):
         with patch("socket.socket", side_effect=AssertionError):
             session = PhoneSession(self.identity, self.store, self.events.append)
-            self.assertIsNone(session.code)
+            self.assertIsNone(session.listener)
             session.close()

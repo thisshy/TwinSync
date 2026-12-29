@@ -107,10 +107,6 @@ class QingLiDialog(QDialog):
         head.addLayout(heading, 1)
         self.route = label("检查连接中", "route")
         head.addWidget(self.route)
-        self.phone = button("手机同步", "phone")
-        self.phone.setAutoDefault(False)
-        self.phone.clicked.connect(self.open_phone)
-        head.addWidget(self.phone)
         layout.addLayout(head)
 
         devices = QHBoxLayout()
@@ -138,6 +134,11 @@ class QingLiDialog(QDialog):
             col.addWidget(self.counters[key], 0, Qt.AlignHCenter)
             row.addLayout(col, 1)
         layout.addWidget(categories)
+        from qingli_phone_ui import PhonePanel
+
+        self.phone = PhonePanel(self)
+        self.phone.written.connect(self.phone_write)
+        layout.addWidget(self.phone)
         self.bar = FlowBar()
         self.bar.setRange(0, 0)
         self.bar.setFixedHeight(4)
@@ -167,20 +168,21 @@ class QingLiDialog(QDialog):
         recolor_buttons(self)
         QTimer.singleShot(0, self, self.preview)
 
-    def open_phone(self):
-        from qingli_phone_ui import PhoneDialog
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.phone.begin()
 
-        dialog = PhoneDialog(self)
-        try:
-            dialog.exec()
-        finally:
-            dialog.stop()
-            dialog.deleteLater()
-        if dialog.changed:
-            if self.work:
-                self.phone_changed = True
-            else:
-                self.preview()
+    def hideEvent(self, event):
+        self.phone.stop()
+        super().hideEvent(event)
+
+    def phone_write(self):
+        if not self.isVisible():
+            return
+        if self.work:
+            self.phone_changed = True
+        else:
+            self.preview()
 
     def preview(self):
         if not self.work:
@@ -204,6 +206,8 @@ class QingLiDialog(QDialog):
 
     def run(self, action, compare=False):
         self.comparing = compare
+        if self.plan is not None and self.phone.session:
+            self.phone.stop()
         self.phone.setEnabled(self.plan is None)
         self.go.setEnabled(False)
         self.check.setEnabled(False)
