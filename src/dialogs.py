@@ -1,16 +1,19 @@
 import time
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLineEdit,
     QMessageBox,
+    QScrollArea,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
 import core as c
@@ -24,18 +27,28 @@ class Settings(QDialog):
     def __init__(self, win):
         super().__init__(win)
         self.setWindowTitle("偏好设置")
-        self.resize(590, 575)
+        self.resize(620, 584)
+        self.setMinimumSize(500, 350)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(12)
         layout.addLayout(section("偏好设置", "settings"))
-        network, area = panel(pad=16, gap=10)
-        layout.addWidget(network)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        cards = QVBoxLayout(content)
+        cards.setContentsMargins(0, 0, 4, 0)
+        cards.setSpacing(10)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+        network, area = panel(pad=14, gap=10)
+        cards.addWidget(network)
         self.links = LinkSettings(win)
         area.addWidget(self.links)
         self.finished.connect(lambda _: self.links.cancel())
         choices, form = panel(pad=16, gap=11)
-        layout.addWidget(choices)
+        cards.addWidget(choices)
         form.addWidget(label("启动与外观", "strong"))
         self.auto = QCheckBox("打开应用时自动扫描差异")
         self.auto.setChecked(win.prefs.get("auto", True))
@@ -50,20 +63,48 @@ class Settings(QDialog):
         visual.addWidget(self.dark)
         visual.addWidget(self.reduce)
         visual.addStretch()
-        self.keys = QCheckBox("本次允许提交私有 GitHub 仓库的密钥")
+        git, options = panel(pad=12)
+        cards.addWidget(git)
+        heading = QHBoxLayout()
+        options.addLayout(heading)
+        heading.addWidget(label("本次 Git 提交", "strong"))
+        self.permission = label("", "small")
+        heading.addWidget(self.permission)
+        heading.addStretch()
+        self.advanced = button("展开高级选项", "", "link")
+        self.advanced.setAutoDefault(False)
+        self.advanced.setCheckable(True)
+        heading.addWidget(self.advanced)
+        self.keys = QCheckBox("允许提交私有 GitHub 仓库的密钥（仅本次运行有效）")
         self.keys.setChecked(win.keys.isChecked())
-        form.addWidget(self.keys)
+        options.addWidget(self.keys)
         tip = label(
-            "密钥选项仅对本次运行有效。勾选后 .env、.key 和 .pem 文件可能写入 Git 历史，提交前会列出文件名。",
+            "勾选后 .env、.key 和 .pem 文件可能写入 Git 历史。提交前会列出文件名，仍可跳过。",
             "small",
         )
         tip.setWordWrap(True)
-        form.addWidget(tip)
+        options.addWidget(tip)
+        self.keys.hide()
+        tip.hide()
+
+        def expand(opened):
+            self.advanced.setText("收起高级选项" if opened else "展开高级选项")
+            self.keys.setVisible(opened)
+            tip.setVisible(opened)
+            if opened:
+                self.keys.setFocus()
+                QTimer.singleShot(0, self, lambda: scroll.ensureWidgetVisible(tip))
+
+        def update_permission(checked):
+            self.permission.setText("本次已允许提交密钥" if checked else "密钥默认跳过")
+
+        self.advanced.toggled.connect(expand)
+        self.keys.toggled.connect(update_permission)
+        update_permission(self.keys.isChecked())
         if c.CONFIG.get("allow_private_keys") is not True:
             self.keys.setChecked(False)
-            self.keys.hide()
-            tip.hide()
-        layout.addStretch()
+            git.hide()
+        cards.addStretch()
         h = QHBoxLayout()
         layout.addLayout(h)
         h.addStretch()

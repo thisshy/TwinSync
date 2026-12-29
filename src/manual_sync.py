@@ -1,7 +1,8 @@
 """Explicit per-item choices. Automatic sync plans are never modified."""
 
 import time
-from collections import Counter
+from collections import Counter, defaultdict
+from datetime import datetime
 
 import core as c
 import cx_chats as ch
@@ -151,6 +152,7 @@ def chat_rows(session, only=None, include_equal=False, details=None, verify=()):
     result = {}
     skipped = 0
     archived = {s: set(inv[s].get("archived", ())) for s in PEER}
+    review = {}
     for uid in sorted(
         keys, key=lambda k: max(rows[s].get(k, {}).get("date", 0) for s in PEER), reverse=True
     ):
@@ -171,12 +173,33 @@ def chat_rows(session, only=None, include_equal=False, details=None, verify=()):
                 owner and any(inv[s]["owner"] != owner for s in PEER) for owner in owners
             ):
                 problems.append("两端对话所属账号不一致")
+        review[uid] = infos, problems
+
+    # Batch only eligible previews. Re-read each reviewed ID for apply and verification.
+    previews = {}
+    if only is None and not verify:
+        for side in PEER:
+            expected = {
+                uid: infos[side]
+                for uid, (infos, issues) in review.items()
+                if not issues and side in infos
+            }
+            previews[side] = cx.probe_many(nodes[side], expected, session=session)
+    for uid, (infos, problems) in review.items():
+        fc.checkpoint(session)
         probes = {}
         if not problems:
             for side, info in infos.items():
                 try:
-                    probes[side] = nodes[side].cx_probe(uid, info, uid, None, True)
-                except ConnectionError:
+                    probe = (
+                        previews[side][uid]
+                        if previews
+                        else nodes[side].cx_probe(uid, info, uid, None, True)
+                    )
+                    if isinstance(probe, str):
+                        raise ValueError(probe)
+                    probes[side] = probe
+                except (ConnectionError, TimeoutError):
                     raise
                 except (OSError, ValueError, RuntimeError) as error:
                     problems.append(f"{LABEL[side]} · 核验失败，{str(error)[:150]}")
@@ -336,25 +359,157 @@ def validate(snapshot, choices):
             )
 
 
-def details(snapshot, choices):
-    lines = []
-    deletes = []
-    for k, a in choices.items():
-        row = snapshot["rows"][k]
-        name = row["title"]
-        if snapshot["kind"] == "chats":
-            name += " · " + k[-8:]
-        if row.get("older_pair"):
-            name += " · 旧对话只更新名称和项目"
-        lines.append(caption(a) + " · " + name)
-        for side in targets(row, a):
-            prefix = LABEL[side] + " · "
-            if snapshot["kind"] == "folders":
-                meta = row["meta"][side]
-                deletes.extend(prefix + "文件夹 · " + f for f in meta["dirs"])
-                deletes.extend(prefix + f for f in sorted(meta["files"]))
+def chat_title(meta):
+    return meta.get("name") or meta["title"]
+
+
+def chat_label(meta):
+    return (meta.get("project") or "无项目") + " · " + chat_title(meta)
+
+
+def effect(kind, row, side):
+    """Describe the selected write, independently of which device supplied it."""
+    if side not in PEER:
+        return caption(side)
+    if PEER[side] not in row["meta"]:
+        return "新增正文" if kind == "chats" else "新增"
+    if kind != "chats":
+        return "覆盖"
+    job = row["copies"][side]
+    if not job.get("metadata_only"):
+        return "覆盖正文"
+    if job.get("rename"):
+        return "仅名称和归属" if "project" in job else "仅改名"
+    return "仅项目归属"
+
+
+def risks(kind, row, side):
+    """Only compare clocks for fields this choice replaces."""
+    if side not in PEER or PEER[side] not in row["meta"]:
+        return ()
+    src, dst = row["meta"][side], row["meta"][PEER[side]]
+    if kind == "files":
+        return ("来源较早",) if src[2] < dst[2] else ()
+    job = row["copies"][side]
+    warnings = []
+    if not job.get("metadata_only"):
+        earlier = (
+            ch.update_order(src, dst) < 0
+            if src.get("stamp") and dst.get("stamp")
+            else src["date"] < dst["date"]
+        )
+        if earlier:
+            warnings.append("来源较早")
+    # The names index records normalized UTC timestamps, separate from last activity.
+    if job.get("rename") and src.get("named_at") and src["named_at"] < dst.get("named_at", ""):
+        warnings.append("目标改名较新")
+    return tuple(warnings)
+
+
+def local_time(seconds, fraction=""):
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(seconds))
+    return stamp + ("." + fraction.rstrip("0") if fraction.rstrip("0") else "")
+
+
+def name_time(meta):
+    stamp = meta.get("named_at")
+    if not stamp:
+        return "时间未知"
+    date = datetime.fromisoformat(stamp).astimezone()
+    return date.replace(tzinfo=None).isoformat(" ")
+
+
+def risk_notice(kind, row, side):
+    flags = risks(kind, row, side)
+    if not flags:
+        return ""
+    other = PEER[side]
+    texts = []
+    if kind == "files":
+        title = row["title"]
+        for s in (side, other):
+            secs, ns = divmod(row["meta"][s][2], 10**9)
+            texts.append(LABEL[s] + " " + local_time(secs, f"{ns:09d}"))
+    else:
+        title = "最终名称「" + chat_title(row["meta"][side]) + "」"
+        precise = all(i.get("stamp") and (i["stamp"][0] or 0) > 0 for i in row["meta"].values())
+        for s in (side, other):
+            info = row["meta"][s]
+            fields = [LABEL[s] + "「" + chat_title(info) + "」"]
+            if "来源较早" in flags:
+                secs, ms = divmod(info["stamp"][0], 1000) if precise else (info["date"], 0)
+                fields.append("活动 " + local_time(secs, f"{ms:03d}"))
+            if "目标改名较新" in flags:
+                fields.append("改名 " + name_time(info))
+            texts.append("  ".join(fields))
+    return "、".join(flags) + " · " + title + "\n" + "  →  ".join(texts)
+
+
+class DeletionLines(list):
+    """Keep physical paths for the existing review API and count logical objects separately."""
+
+    def __init__(self, kind):
+        super().__init__()
+        self.kind = kind
+        self.objects = self.copies = self.files = self.directories = 0
+        self.sides = set()
+
+    @property
+    def subject(self):
+        unit = {"chats": "条对话", "files": "个文件", "folders": "个文件夹"}[self.kind]
+        return f"{self.objects} {unit}"
+
+    @property
+    def heading(self):
+        where = "两台设备" if len(self.sides) == 2 else LABEL[next(iter(self.sides))]
+        text = f"从{where}永久删除 {self.subject}，共 {self.copies} 份"
+        if self.kind == "folders":
+            text += f"（含 {self.directories - self.copies} 个子目录、{self.files} 个文件）"
+        return text
+
+    def add(self, key, row, sides):
+        self.objects += 1
+        self.copies += len(sides)
+        self.sides.update(sides)
+        for side in sides:
+            prefix = f"#{self.objects}  {LABEL[side]} · "
+            meta = row["meta"][side]
+            if self.kind == "folders":
+                self.directories += len(meta["dirs"])
+                self.files += len(meta["files"])
+                self.extend(prefix + "文件夹 · " + display_path(f) for f in meta["dirs"])
+                self.extend(prefix + display_path(f) for f in sorted(meta["files"]))
+            elif self.kind == "chats":
+                self.append(prefix + chat_label(meta) + " · " + key[-8:])
             else:
-                deletes.append(prefix + name)
+                self.append(prefix + row["title"])
+
+
+def details(snapshot, choices):
+    kind = snapshot["kind"]
+    groups = defaultdict(list)
+    deletes = DeletionLines(kind)
+    for key, action in choices.items():
+        row = snapshot["rows"][key]
+        name = row["title"]
+        if kind == "chats":
+            if action in PEER:
+                name = "最终名称「" + chat_title(row["meta"][action]) + "」"
+                name += " · " + (row["meta"][action]["project"] or "无项目")
+                if row.get("older_pair"):
+                    name += " · 旧对话保留两端正文"
+            else:
+                name = "，".join(
+                    LABEL[s] + "「" + chat_title(i) + "」" for s, i in row["meta"].items()
+                )
+            name += " · " + key[-8:]
+        groups[effect(kind, row, action)].append(caption(action) + " · " + name)
+        if sides := targets(row, action):
+            deletes.add(key, row, sides)
+    lines = []
+    for effect_name, entries in groups.items():
+        lines.append(f"【{effect_name} · {len(entries)} 项】")
+        lines.extend(entries)
     return lines, deletes
 
 
@@ -388,7 +543,11 @@ def remove_or_keep(session, kind, key, row, action, ids, log):
     guard = keep or (remove[-1] if len(remove) == 2 else "")
     if guard:
         rule = dict(
-            kind=kind, key=key, title=row["title"], owner=guard, identity=ids.get(guard, "")
+            kind=kind,
+            key=key,
+            title=chat_label(meta[guard]) if kind == "chats" else row["title"],
+            owner=guard,
+            identity=ids.get(guard, ""),
         )
         updated = dict(rules)
         updated[token] = rule
@@ -396,7 +555,8 @@ def remove_or_keep(session, kind, key, row, action, ids, log):
         rules = updated
     for s in remove:
         fc.checkpoint(session)
-        session.note("删除 · " + LABEL[s] + " · " + row["title"])
+        name = chat_label(meta[s]) if kind == "chats" else row["title"]
+        session.note("删除 · " + LABEL[s] + " · " + name)
         node = session.nodes[s]
         try:
             if kind == "files":
@@ -408,11 +568,11 @@ def remove_or_keep(session, kind, key, row, action, ids, log):
                     key, meta[s], row["hashes"][s], max(i["date"] for i in meta.values())
                 )
         except Exception:
-            log.add("手动删除", row["title"], LABEL[s], "失败")
+            log.add("手动删除", name, LABEL[s], "失败")
             raise
-        log.add("手动删除", row["title"], LABEL[s])
+        log.add("手动删除", name, LABEL[s])
     if keep:
-        log.add("单端保留", row["title"], LABEL[keep])
+        log.add("单端保留", rule["title"], LABEL[keep])
     else:
         updated = dict(rules)
         updated.pop(token, None)

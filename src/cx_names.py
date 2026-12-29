@@ -69,25 +69,29 @@ def fingerprint(info):
     return hashlib.sha256(json.dumps([info["owner"], info["name"]]).encode()).hexdigest()
 
 
-def direction(desktop, laptop, prior):
-    """Return the device that renamed this thread, or require an explicit choice."""
+def decision(desktop, laptop, prior):
+    """The displayed reason must follow the exact branch used for the decision."""
     if prior:
         if prior == fingerprint(desktop):
-            return "laptop"
+            return "laptop", "上次同步后仅此端改名"
         if prior == fingerprint(laptop):
-            return "desktop"
-        return None  # Both changed since the last successful sync.
+            return "desktop", "上次同步后仅此端改名"
+        return None, "上次同步后两端均改名"
     if not desktop["name"] or not laptop["name"]:
-        return "desktop" if desktop["name"] else "laptop"
+        return ("desktop" if desktop["name"] else "laptop"), "仅此端有名称"
     a, b = desktop["named_at"], laptop["named_at"]
     if a and b and a != b:
-        return "desktop" if a > b else "laptop"
+        return ("desktop" if a > b else "laptop"), "改名时间较晚"
     if bool(a) != bool(b) and desktop["manual_name"] != laptop["manual_name"]:
         if a and desktop["manual_name"]:
-            return "desktop"
+            return "desktop", "有手动命名记录"
         if b and laptop["manual_name"]:
-            return "laptop"
-    return None
+            return "laptop", "有手动命名记录"
+    return None, "改名时间相同" if a and b else "缺少可靠改名记录"
+
+
+def direction(desktop, laptop, prior):
+    return decision(desktop, laptop, prior)[0]
 
 
 def chosen(job):

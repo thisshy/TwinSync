@@ -100,7 +100,7 @@ class Files(unittest.TestCase):
             self.assertFalse(dlg.choices())
             dlg.batch(D)
             self.assertEqual(dlg.choices(), {self.a: D, self.b: D})
-            item, pick = dlg.items[self.b]
+            pick = dlg.ensure_picker(self.b)
             pick.setCurrentIndex(pick.findData(L))
             self.assertEqual(dlg.choices()[self.b], L)
             dlg.items[self.c][0].setCheckState(0, Qt.Checked)
@@ -128,6 +128,28 @@ class Chats(unittest.TestCase):
 
     def scan(self):
         return m.scan(self.s, "chats", [])
+
+    def test_batch_probe_skips_only_bad_row_and_never_reuses_preview(self):
+        good, bad = seed(self.d), seed(self.d)
+        node = self.s.nodes[D]
+        batch = node.cx_probe_batch
+
+        def fault(expected, limits):
+            results = batch(expected, limits)
+            results[bad] = "读取失败"
+            return results
+
+        with patch.object(node, "cx_probe_batch", side_effect=fault) as many:
+            preview = self.scan()
+            self.assertEqual(set(preview["rows"]), {good})
+            self.assertIn("读取失败", preview["skip_details"][0]["reason"])
+            many.assert_called_once()
+            ids = {good, bad}
+            with patch.object(node, "cx_probe", wraps=node.cx_probe) as single:
+                self.assertEqual(set(m.scan(self.s, "chats", [], only=ids)["rows"]), ids)
+                self.assertEqual(set(m.scan(self.s, "chats", [], verify=ids)["rows"]), ids)
+                self.assertEqual(single.call_count, 4)
+            many.assert_called_once()
 
     def test_force_older_and_project(self):
         uid = seed(self.d, project=True, lines=("old",), age=18 * 86400)

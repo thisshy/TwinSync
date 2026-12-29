@@ -286,11 +286,13 @@ def rules(r):
     return new if not f.exists() or new != f.read_text(encoding="utf-8-sig") else ""
 
 
-def change_list(r):
+def change_list(r, new_files=None):
     root = check(r)
-    files = entries(git(r, "diff", "--name-only", "--no-renames", "-z", "HEAD")) + entries(
-        git(r, "ls-files", "--others", "--exclude-standard", "-z")
-    )
+    modified = entries(git(r, "diff", "--name-only", "--no-renames", "-z", "HEAD"))
+    untracked = entries(git(r, "ls-files", "--others", "--exclude-standard", "-z"))
+    if new_files is not None:
+        new_files.update(untracked)
+    files = modified + untracked
     todo = {}
     sensitive = []
     for x in sorted(set(files)):
@@ -344,8 +346,10 @@ def repo_info(r, fetch=False):
         except Exception as e:
             err = str(e)
     ref = git(r, "rev-parse", "refs/remotes/origin/main") if not err else None
-    files, secrets = change_list(r)
-    return dict(head=head, ref=ref, changes=files, secrets=secrets, rules=bool(rules(r)), err=err)
+    added = set()
+    files, secrets = change_list(r, added)
+    return dict(head=head, ref=ref, changes=files, secrets=secrets, rules=bool(rules(r)),
+                err=err, added=sorted(added.intersection(files)))
 
 
 def fingerprint(r):

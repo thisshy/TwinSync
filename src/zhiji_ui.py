@@ -45,10 +45,13 @@ class OverwriteDialog(QDialog):
         if summary["markers"]:
             body.addWidget(label(f"另有 {summary['markers']} 项删除标记需对齐。", "small"))
         _, changed, removed = summary["totals"]
+        clearing = empty_source and removed > 0
         if changed or removed:
             warning = f"{target}将改写 {changed} 项、移除 {removed} 项，无法撤销。"
-            if empty_source:
-                warning = "来源没有记录，目标端的知己记录将全部清空，无法撤销。"
+            if clearing:
+                warning = (
+                    f"{LABEL[source]}没有记录，将清空{target}全部 {removed} 项知己记录，无法撤销。"
+                )
             notice = label(warning)
             notice.setWordWrap(True)
             color, bg = tone(5)
@@ -61,7 +64,10 @@ class OverwriteDialog(QDialog):
         cancel.clicked.connect(self.reject)
         cancel.setDefault(True)
         actions.addWidget(cancel)
-        confirm = button("确认覆盖" + target, "", "primary")
+        if clearing:
+            confirm = button(f"清空{target}的 {removed} 项知己记录", "", "danger")
+        else:
+            confirm = button("确认覆盖" + target, "", "primary")
         confirm.setAutoDefault(False)
         confirm.clicked.connect(self.accept)
         actions.addWidget(confirm)
@@ -95,7 +101,7 @@ class ZhijiDialog(QDialog):
         heading = QVBoxLayout()
         heading.setSpacing(2)
         heading.addWidget(label("知己单向同步", "h"))
-        heading.addWidget(label("选最近使用的电脑作为来源，另一台按它更新。", "small"))
+        heading.addWidget(label("先预览目标端的变化，确认后才会覆盖。", "small"))
         head.addLayout(heading, 1)
         self.route = label("检查连接中", "route")
         head.addWidget(self.route)
@@ -123,7 +129,7 @@ class ZhijiDialog(QDialog):
             self.stats[source] = cells
             body.addStretch()
             body.addSpacing(3)
-            go = button("以" + LABEL[source] + "为准", "", "primary")
+            go = button("预览覆盖" + LABEL[zj.PEER[source]], "", "primary")
             go.setAutoDefault(False)
             go.clicked.connect(lambda _=False, side=source: self.apply(side))
             go.setEnabled(False)
@@ -176,6 +182,7 @@ class ZhijiDialog(QDialog):
     def run(self, action):
         for control in (self.check, self.dismiss, *self.buttons.values()):
             control.setEnabled(False)
+        self.status.setStyleSheet("")
         self.bar.show()
         self.route.setText("检查连接中")
         self.status.setText("正在连接另一台电脑…")
@@ -219,13 +226,18 @@ class ZhijiDialog(QDialog):
             self.stats[source][-1].setStyleSheet(f"color:#{tone(5)[0]}" if removed else "")
             self.buttons[source].setEnabled(bool(plan["changes"]))
         if plan["changes"]:
-            text = "先选方向查看明细，确认后才会覆盖。"
+            text = "请选择要保留的来源，另一台电脑将按它更新。"
             if plan.get("completed"):
                 text = "已按确认的版本覆盖，期间又有新变化。"
-            elif not all(v["groups"] for v in plan["views"].values()):
-                text = "有一台电脑的知己记录为空，请留意覆盖方向。"
             elif all(not any(d["totals"]) for d in plan["directions"].values()):
                 text = "两端内容一致，仅有删除标记不同。"
+            for source in SIDES:
+                removed = plan["directions"][source]["totals"][2]
+                if removed and not plan["views"][source]["groups"]:
+                    target = LABEL[zj.PEER[source]]
+                    text = f"{LABEL[source]}没有记录。以它为准将清空{target}全部 {removed} 项知己记录。"
+                    self.status.setStyleSheet(f"color:#{tone(5)[0]}")
+                    break
         elif plan.get("completed"):
             text = f"{zj.DIRECTION[plan['completed']]}  ·  已覆盖，两端知己记录一致。"
             dissolve(self.route)

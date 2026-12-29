@@ -256,6 +256,7 @@ class Session:
 
     def resolve(self, plan, choices):
         with journal.run("冲突与删除", self) as log:
+            self.action_log = log
             return self._resolve(plan, choices, log)
 
     def _resolve(self, plan, choices, log):
@@ -372,6 +373,7 @@ class Session:
     def apply(self, plan, allow_git):
         title = {"git": "Git 同步", "files": "文件同步"}.get(plan.get("mode"), "桌面同步")
         with journal.run(title, self) as log:
+            self.action_log = log
             return self._apply(plan, allow_git, log)
 
     def _apply(self, plan, allow_git, log):

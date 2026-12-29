@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <sub>TwinSync 3.9.1 · 3.7 版界面实录，使用示例数据 · <a href="docs/images/overview.gif">完整动图</a> · <a href="docs/images/overview.png">静态总览</a> · <a href="docs/guide.md#界面与动效">动效设置</a></sub>
+  <sub>TwinSync 3.10.0 · 3.7 版界面实录，使用示例数据 · <a href="docs/images/overview.gif">完整动图</a> · <a href="docs/images/overview.png">静态总览</a> · <a href="docs/guide.md#界面与动效">动效设置</a></sub>
 </p>
 
 ## 切换设备
@@ -72,10 +72,11 @@
 - **Codex 对话**　此功能依赖客户端本地数据格式，仍属实验性功能。同一条聊天在两边分别续聊后，以最后更新时间较晚的一版覆盖旧版，即使新版更短。时间相同且历史分叉时跳过。归档、子对话和登录配置不参与同步，完整记忆库默认关闭。
 
 <details>
-<summary><strong>版本记录</strong>　3.9.1 及早期更新</summary>
+<summary><strong>版本记录</strong>　3.10.0 及早期更新</summary>
 
 | 版本 | 主要变化 |
 | --- | --- |
+| 3.10.0 | [核对本次同步](docs/guide.md#核对本次同步)可查看隐藏勾选和最终对话标题，预警旧版本覆盖与永久删除。优化大清单、窄窗和复查重试。 |
 | 3.9.1 | [晴历手机同步](docs/guide.md#晴历手动同步)支持预配置的安卓设备。选中电脑后手动同步，关窗即断开。 |
 | 3.8.2 | 恢复的文件不再默认删除。Git 检查全文及待推送历史。旧对话支持改名和移动，补强工作目录、轮次和同步结果核对。 |
 | 3.8.1 | [Codex 对话改名](docs/guide.md#codex-对话与记忆)独立判断方向。只改名时不重传聊天，命名冲突可手选。 |

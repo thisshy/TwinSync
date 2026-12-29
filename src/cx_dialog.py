@@ -1,6 +1,7 @@
 """Review Codex transfers or a complete switch, then run one confirmed batch."""
 
 import threading
+from collections import Counter
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
@@ -16,13 +17,33 @@ import core as c
 import cx_plan as cx
 import file_changes as fc
 import handoff
-from appearance import Picker, button, label, mark, panel, recolor_buttons
+from appearance import Picker, button, label, mark, panel, recolor_buttons, tone
 from cx_backup_ui import CodexBackups
-from cx_selection import Selection
+from cx_selection import Selection, change_kind, final_name, name_side, review_line
 from handoff_ui import DesktopReview, detail_lines, has_work
 from motion import FlowBar, MotionTabs, dissolve
 from sync import LABEL, Session, size
 from sync_confirmation import confirm_sync
+
+
+def chat_summary(jobs):
+    chats = [job for job in jobs if job["kind"] == "chat"]
+    if not chats:
+        return []
+    counts = Counter(map(change_kind, chats))
+    lines = ["聊天  " + "，".join(f"{kind} {n} 项" for kind, n in counts.items()) + "。"]
+    if any(j.get("metadata_only") for j in chats):
+        lines.append("仅变更名称或项目的对话，两端各自保留正文。")
+    reverse = [j for j in chats if j.get("rename_source")]
+    if reverse:
+        first = reverse[0]
+        name = final_name(first)
+        field = "项目" if first.get("metadata_only") else "正文"
+        text = f"{field}取{LABEL[first['side']]}，名称取{LABEL[name_side(first)]}「{name[:46] + ('…' if len(name) > 46 else '')}」。"
+        if len(reverse) > 1:
+            text = f"{len(reverse)} 项名称方向相反，详见清单。首项" + text
+        lines.append(text)
+    return lines
 
 
 class Work(QThread):
@@ -78,7 +99,7 @@ class CodexDialog(QDialog):
         hint = label(
             "当前目录范围内的文件与 Git 仓库，加上所选 Codex 内容。双向核对后再确认。"
             if switch
-            else "近 14 天主对话    ·    两端已有的旧对话只更新名称和项目    ·    排除归档和子对话",
+            else "近 14 天主对话 · 旧对话仅同步名称和项目 · 排除归档与子对话",
             "small",
         )
         hint.setWordWrap(True)
@@ -129,8 +150,27 @@ class CodexDialog(QDialog):
         self.memory.currentIndexChanged.connect(self.reset)
         self.summary = label("", "strong")
         self.summary.setWordWrap(True)
-        v.addWidget(self.summary)
+        review = QHBoxLayout()
+        v.addLayout(review)
+        review.addWidget(self.summary, 1)
         self.selection = Selection()
+        self.deleting = button("", style="link")
+        self.unresolved = button("", style="link")
+        self.skipped = button("", style="link")
+        self.chosen = button("", style="link")
+        self.keep = button("仅保留可见")
+        self.review_buttons = (self.deleting, self.unresolved, self.skipped, self.chosen, self.keep)
+        for b in self.review_buttons:
+            b.setAutoDefault(False)
+            review.addWidget(b)
+        self.deleting.clicked.connect(lambda: self.locate(True))
+        self.unresolved.clicked.connect(lambda: self.locate(False))
+        self.skipped.clicked.connect(lambda: self.review_codex("跳过"))
+        self.chosen.clicked.connect(lambda: self.review_codex("已勾选"))
+        self.keep.clicked.connect(self.selection.keep_visible)
+        self.keep.setToolTip("取消所有被筛选或折叠隐藏的勾选，其他项不变。")
+        self.deleting.setToolTip("依次定位将永久删除的文件，可改为跳过或恢复。")
+        self.unresolved.setToolTip("依次定位本次会跳过的文件冲突。")
         self.desktop = None
         if switch:
             self.tabs = MotionTabs()
@@ -139,6 +179,7 @@ class CodexDialog(QDialog):
             self.tabs.addTab(self.desktop, "文件与 Git")
             self.tabs.addTab(self.selection, "Codex")
             self.desktop.changed.connect(self.count)
+            self.tabs.currentChanged.connect(self.count)
         else:
             v.addWidget(self.selection, 1)
         self.selection.changed.connect(self.count)
@@ -213,6 +254,8 @@ class CodexDialog(QDialog):
         self.snapshot = None
         self.go.setEnabled(False)
         self.selection.clear()
+        for b in self.review_buttons:
+            b.hide()
         self.route.clear()
         if self.desktop:
             self.desktop.clear()
@@ -244,34 +287,67 @@ class CodexDialog(QDialog):
         dlg.exec()
         dlg.deleteLater()
 
+    def review_codex(self, mode):
+        if self.switch:
+            self.tabs.setCurrentIndex(1)
+        self.selection.review(mode)
+
+    def risk_keys(self, deleting):
+        actions = self.desktop.actions()
+        if deleting:
+            return [k for k, v in actions.items() if v == "remove"]
+        return [k for k in self.snapshot["ordinary"]["conf"] if k not in actions]
+
+    def locate(self, deleting):
+        self.tabs.setCurrentIndex(0)
+        self.desktop.locate(self.risk_keys(deleting))
+
     def count(self, *_):
         if self.busy or not self.snapshot:
             return
         selected = self.selection.selected()
         jobs = [j for _, _, js in selected for j in js]
-        need = [
-            LABEL[s]
-            for s in sorted(cx.receivers(jobs))
-            if LABEL[s] in self.snapshot["codex"]["running"]
-        ]
+        required = sorted(cx.receivers(jobs))
+        need = [LABEL[s] for s in required if LABEL[s] in self.snapshot["codex"]["running"]]
         p = self.snapshot["ordinary"]
         actions = self.desktop.actions() if p else {}
-        hidden = self.selection.hidden_count()
-        text = f"已选 {len(selected)} 项" + (f"，含筛选隐藏的 {hidden} 项" if hidden else "")
-        if self.switch:
-            text = "Codex " + text + f"    ·    已指定处理方式 {len(actions)} 项"
-        self.wait.setEnabled(bool(cx.receivers(jobs)))
-        self.reopen.setEnabled(self.switch or bool(cx.receivers(jobs)))
+        hidden = self.selection.hidden_count(folded=True)
+        skip = sum(not row["choices"] for row in self.selection.rows)
+        self.skipped.setVisible(bool(skip))
+        self.skipped.setText(f"核对跳过 {skip}")
+        self.chosen.setVisible(bool(selected))
+        self.chosen.setText(f"查看已选 {len(selected)}" + (f" · 隐藏 {hidden}" if hidden else ""))
+        self.keep.setVisible(bool(hidden) and (not self.switch or self.tabs.currentIndex() == 1))
+        text = f"Codex 已选 {len(selected)} 项" + (
+            f"，含筛选或折叠隐藏 {hidden} 项" if hidden else ""
+        )
+        if p:
+            for b, title, deletion, color in (
+                (self.deleting, "永久删除", True, 5),
+                (self.unresolved, "未处理冲突", False, 3),
+            ):
+                n = len(self.risk_keys(deletion))
+                b.setText(f"{title} {n}")
+                b.setEnabled(bool(n))
+                b.setStyleSheet(
+                    f"color:#{tone(color)[0]};background:#{tone(color)[1]}" if n else ""
+                )
+                b.show()
+            text += f"    ·    文件已指定 {len(actions)} 项"
+        self.wait.setEnabled(bool(required))
+        self.reopen.setEnabled(self.switch or bool(required))
         self.go.setEnabled(bool(selected or actions or has_work(p)) and not (p and p["errors"]))
-        self.go.setText("确认切换" if self.switch else f"同步选中项（{len(selected)}）")
+        scope = "确认切换" if self.switch else f"同步 {len(selected)} 项"
+        self.go.setText(scope + (f"（含隐藏 {hidden}）" if hidden else ""))
         if p and p["errors"]:
             text = "桌面扫描有错误，请核对扫描提示并重扫。"
         elif self.snapshot["error"]:
             text += "    ·    Codex 未完成扫描，详见结果"
-        elif need:
-            text += "    ·    需退出 Codex 的设备    " + "、".join(need)
+        elif required:
+            states = [LABEL[s] + ("需退出" if LABEL[s] in need else "已退出") for s in required]
+            text += "    ·    扫描时 Codex 状态    " + "、".join(states)
         else:
-            text += "    ·    执行前将再次核对"
+            text += "    ·    无需退出 Codex"
         self.status.setText(text)
         self.highlight(bool(need))
 
@@ -288,7 +364,7 @@ class CodexDialog(QDialog):
             self.tabs.setTabText(0, f"文件与 Git   {f + g + x}")
             self.tabs.setTabText(1, f"Codex   {len(plan['rows'])}")
             self.tabs.setCurrentIndex(0 if f + g + x or p["errors"] else 1 if plan["rows"] else 0)
-            summary = f"文件与目录 {f} 项    ·    Git 待处理 {g} 个    ·    冲突与删除 {x} 项    ·    Codex 可处理 {n} 项，跳过 {skip} 项"
+            summary = f"文件与目录 {f}   ·   Git {g}   ·   Codex 可处理 {n}"
             if not (f + g + x + len(plan["rows"]) or handoff.issues(snap)):
                 summary = self.target + "已就绪，所选范围没有差异。"
         else:
@@ -315,6 +391,7 @@ class CodexDialog(QDialog):
         self.progress.setVisible(value)
         self.progress.setRange(0, 0)
         for w in (
+            *self.review_buttons,
             self.close_button,
             self.options,
             self.scan,
@@ -429,8 +506,10 @@ class CodexDialog(QDialog):
         wait = self.wait.isChecked() and self.wait.isEnabled()
         reopen = self.reopen.isChecked() and self.reopen.isEnabled()
         actions = self.desktop.actions() if self.desktop else {}
-        hidden = self.selection.hidden_count()
-        sides = "、".join(LABEL[s] for s in sorted(cx.receivers(jobs)))
+        hidden = self.selection.hidden_count(folded=True)
+        sides = "、".join(
+            LABEL[s] for s in sorted(cx.receivers(jobs)) if LABEL[s] in snap["codex"]["running"]
+        )
         lines = []
         details = []
         if p:
@@ -444,18 +523,19 @@ class CodexDialog(QDialog):
                 lines.append("Codex 扫描失败，本次不会传输 Codex。")
             details.extend(detail_lines(p, actions))
         lines.append(f"Codex 已选 {len(picks)} 项，共 {len(jobs)} 次操作。")
-        if jobs and all(j.get("metadata_only") for j in jobs):
-            lines.append("所选 Codex 项仅更新名称或项目归属，聊天记录保持不变。")
-        elif jobs:
-            lines.append("直接覆盖接收端旧版本，不留备份。")
+        lines.extend(chat_summary(jobs))
+        if any(j.get("fork") or j["kind"] != "chat" for j in jobs):
+            lines.append("覆盖接收端旧版本，不留备份。")
         if hidden:
-            lines.append(f"包含筛选隐藏的 {hidden} 项。")
+            lines.append(f"包含筛选或折叠隐藏的 {hidden} 项。")
         if sides:
             lines.append(
                 ("等待手动退出后自动继续，请退出" if wait else "请事先完全退出")
                 + sides
                 + "的 Codex。"
             )
+        elif cx.receivers(jobs):
+            lines.append("所需设备扫描时已退出 Codex，写入前将再次核对。")
         if reopen:
             lines.append(
                 "成功后在" + self.target + "打开 Codex。"
@@ -468,26 +548,10 @@ class CodexDialog(QDialog):
             lines.append("规则和技能会影响新对话，请核对来源。")
         deletes = fc.deletion_list(p, [k for k, v in actions.items() if v == "remove"]) if p else []
         for i, row, selected in picks:
-            action = self.selection.actions[i]
-            if selected[0].get("older_pair"):
-                job = selected[0]
-                kept = job["dst"] if job.get("rename_source") else job["src"]
-                target = job.get("project", kept["project"]) or "无项目"
-                action += "（仅更新旧对话信息，保留「" + kept["title"] + "」 · " + target + "）"
-            elif selected[0].get("rename") or selected[0].get("rename_source"):
-                job = selected[0]
-                kept = job["dst"] if job.get("rename_source") else job["src"]
-                action = LABEL[job["side"]] + " → " + LABEL[cx.OTHER[job["side"]]]
-                action += (
-                    "（"
-                    + row["status"].replace("，请选方向", "")
-                    + "，保留「"
-                    + kept["title"]
-                    + "」）"
-                )
-            elif any("project" in job for job in selected):
-                action += "（" + row["status"] + "）"
-            details.append(f"{action} · {row['project'] or row['kind']} · {row['title']}")
+            if row["kind"] == "聊天":
+                details.extend(review_line(row, job) for job in selected)
+            else:
+                details.append(f"{self.selection.actions[i]} · {row['kind']} · {row['title']}")
         question = "确认双向同步，准备切换到" + self.target + "？" if p else "执行所选 Codex 同步？"
         if confirm_sync(
             self,
@@ -517,8 +581,6 @@ class CodexDialog(QDialog):
 
     def highlight(self, active):
         if active:
-            from appearance import tone
-
             fg, bg = tone(3)
             self.status.setStyleSheet(
                 f"color:#{fg};background:#{bg};padding:7px 10px;border-radius:6px;font-weight:600"

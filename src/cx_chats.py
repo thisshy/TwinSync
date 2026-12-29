@@ -483,22 +483,81 @@ def single(home, uid, expected, *, allow_old=False):
         if not expected:
             ensure(not row, "目标已存在同 ID 对话，需重新扫描")
             return
+        check = _file_checker(home, db, hist, side)
+        return check(row, expected, allow_old)
+
+
+def _file_checker(home, db, hist, side):
+    schema = compatible(db, hist)
+    ui = settings(side)
+    ui[LOOSE] = set(ui[LOOSE])
+    pm = projects(db, ui)
+    index = cx_names.read_index(home)
+
+    def check(row, expected, allow_old):
         now = int(time.time())
         ensure(
             row
             and eligible(row, 0 if allow_old else now - DAYS * 86400)
             and not db.execute(
-                "SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=?", (uid,)
+                "SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=?", (row["id"],)
             ).fetchone(),
             "对话已归档、过期或移除",
         )
-        ui = settings(side)
-        meta = dict(
-            describe(home, row, hist, ui, projects(db, ui), now, cx_names.read_index(home)),
-            schema=compatible(db, hist),
-        )
+        meta = dict(describe(home, row, hist, ui, pm, now, index), schema=schema)
         ensure(meta == expected and not meta["reason"], "扫描后对话或项目已变化，请重新扫描")
         return file_for(home, row)
+
+    return check
+
+
+def _versions(home, *databases):
+    versions = [db.execute("PRAGMA data_version").fetchone()[0] for db in databases]
+    path = c.path(home, cx_names.INDEX)
+    if path.exists():
+        st = path.stat()
+        versions.extend((st.st_ino, st.st_size, st.st_mtime_ns))
+    return versions
+
+
+def probe_batch(home, expected, limits=None):
+    """Recheck the scan on fresh connections. No read state survives this request."""
+    result = {}
+    with (
+        closing(ro(home, STATE)) as db,
+        closing(ro(home, HISTORY)) as hist,
+        closing(ro(home, UI)) as side,
+    ):
+        before = _versions(home, db, hist, side)
+        check = _file_checker(home, db, hist, side)
+        owner = latest_owner(db)
+        for uid, info in expected.items():
+            try:
+                ensure(valid_id(uid) and info and not info["reason"], "无效对话")
+                ensure(not info["owner"] or info["owner"] == owner, "对话账号不匹配")
+                row = db.execute("SELECT * FROM threads WHERE id=?", (uid,)).fetchone()
+                f = check(row, info, allow_old=True)
+                limit = limits[uid] if limits is not None else None
+                digest = _digest_log(f, uid, uid, limit, limit is None)
+                st = f.stat()
+                ensure(
+                    info["stamp"][1:] == [st.st_size, st.st_mtime_ns],
+                    "核验时对话已变化，请重新扫描",
+                )
+                result[uid] = digest
+            except (ConnectionError, TimeoutError):
+                raise
+            except (ValueError, RuntimeError, OSError, zstd.ZstdError) as exc:
+                result[uid] = str(exc)[:180] or "会话核验失败"
+        if before != _versions(home, db, hist, side):
+            # Activity elsewhere in Codex should not invalidate unrelated threads.
+            fresh = catalog(home, int(time.time()), expected)
+            for uid, info in expected.items():
+                if fresh["rows"].get(uid) != info or (
+                    info["owner"] and info["owner"] != fresh["owner"]
+                ):
+                    result[uid] = "核验期间对话或项目已变化，请重新扫描"
+    return result
 
 
 def remap(line, old, new):
@@ -550,6 +609,10 @@ def history_end(tail):
 def probe(home, uid, expected, canonical, limit=None, compare=False):
     f = single(home, uid, expected, allow_old=True)
     ensure(f and valid_id(canonical), "无效对话")
+    return _digest_log(f, uid, canonical, limit, compare)
+
+
+def _digest_log(f, uid, canonical, limit, compare):
     n = 0
     sha = hashlib.sha256()
     tail = b""

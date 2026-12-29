@@ -1,22 +1,26 @@
 """Grouped Codex scan results. All choices refer to the original plan indices."""
 
+import textwrap
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from html import escape
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLineEdit,
+    QPlainTextEdit,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+import cx_names
 from appearance import EmptyState, Picker, button, tone
+from cx_plan import OTHER
 from sync import LABEL, size
 
 
@@ -27,6 +31,71 @@ def group_name(row):
         return row["kind"]
     project = row["project"]
     return "项目 · " + project if project and project != "无项目" else "无项目"
+
+
+def change_kind(job):
+    if job.get("metadata_only"):
+        if job.get("project_only"):
+            return "仅项目归属"
+        return "仅名称和项目" if "project" in job else "仅改名"
+    return "续传" if job.get("offset") else "新版覆盖" if job.get("fork") else "新增"
+
+
+def name_side(job):
+    return OTHER[job["side"]] if job.get("rename_source") else job["side"]
+
+
+def final_name(job):
+    kept = cx_names.chosen(job)
+    if "name" in kept and not kept["name"]:
+        return "清除自定义名称，恢复自动标题"
+    return kept.get("name") or kept["title"]
+
+
+def directions(job):
+    def arrow(side):
+        return LABEL[side] + " → " + LABEL[OTHER[side]]
+
+    parts = []
+    if not job.get("metadata_only"):
+        parts.append("正文  " + arrow(job["side"]))
+    if "project" in job:
+        project = OTHER[job["side"]] if job.get("reproject_source") else job["side"]
+        parts.append("项目  " + arrow(project))
+    if job.get("rename") or job.get("rename_source"):
+        parts.append("名称  " + arrow(name_side(job)))
+    return parts
+
+
+def review_line(row, job):
+    text = [change_kind(job), *directions(job)]
+    if job.get("rename") or job.get("rename_source"):
+        text.append("最终名称「" + final_name(job) + "」")
+        if row.get("name_reason"):
+            text.append(row["name_reason"])
+    else:
+        text.append(row["title"])
+    text.append(job.get("project", row["project"]) or "无项目")
+    return "  ·  ".join(text)
+
+
+def rename_cells(row, job, action):
+    sides = {job["side"]: job["src"], OTHER[job["side"]]: job["dst"]}
+    times = []
+    stamps = [sides[s]["named_at"] for s in OTHER]
+    precise = stamps[0][:19] == stamps[1][:19] and stamps[0] != stamps[1]
+    for side in OTHER:
+        stamp = sides[side]["named_at"]
+        fmt = "%H:%M:%S.%f" if precise else "%y-%m-%d %H:%M:%S"
+        when = datetime.fromisoformat(stamp).astimezone().strftime(fmt) if stamp else "无可靠时间"
+        times.append(LABEL[side] + "  " + when)
+    if action:
+        previous = sides[OTHER[name_side(job)]]["title"]
+        title = final_name(job).splitlines()[0] + "   ←   " + previous
+        title += "\n取" + LABEL[name_side(job)] + "名称 · " + row["name_reason"]
+    else:
+        title = "\n".join(LABEL[s] + " · " + sides[s]["title"] for s in OTHER)
+    return title, "\n".join(times)
 
 
 def chat_meta(row, action):
@@ -42,13 +111,7 @@ def chat_meta(row, action):
     jobs = row["choices"].get(action, []) if row["kind"] == "聊天" else []
     amount = "—"
     if jobs and jobs[0].get("metadata_only"):
-        amount = (
-            "仅归属"
-            if jobs[0].get("project_only")
-            else "名称与归属"
-            if "project" in jobs[0]
-            else "仅改名"
-        )
+        amount = change_kind(jobs[0])
     elif jobs and all("bytes" in job["src"] for job in jobs):
         amount = size(sum(job["src"]["bytes"] for job in jobs))
         notes.extend(LABEL[j["side"]] + "会话文件 " + size(j["src"]["bytes"]) for j in jobs)
@@ -79,7 +142,7 @@ class Selection(QWidget):
         self.kind.addItems(["全部类型", "聊天", "规则", "技能", "记忆笔记", "完整记忆"])
         self.direction = Picker()
         self.direction.addItems(
-            ["全部方向", "台式机 → 笔记本", "笔记本 → 台式机", "待选方向", "跳过"]
+            ["全部方向", "台式机 → 笔记本", "笔记本 → 台式机", "待选方向", "跳过", "已勾选"]
         )
         for combo in (self.kind, self.direction):
             combo.currentIndexChanged.connect(self.filter_rows)
@@ -97,23 +160,51 @@ class Selection(QWidget):
         filters.addWidget(self.fold)
         tree = self.tree = QTreeWidget()
         layout.addWidget(tree, 1)
-        tree.setHeaderLabels(["项目 / 内容", "最近更新", "会话大小", "差异", "同步方向"])
-        tree.headerItem().setToolTip(2, "显示来源对话的文件大小。实际传输量可能不同。")
+        tree.setHeaderLabels(
+            ["项目 / 内容与最终名称", "对话更新", "同步内容", "差异 / 改名时间", "同步方向"]
+        )
+        tree.headerItem().setToolTip(2, "仅传输正文时显示来源文件大小。改名和项目变更均保留正文。")
         tree.setStyleSheet("QTreeWidget::item {height: 40px}")
         tree.setIndentation(18)
-        tree.setUniformRowHeights(True)
         tree.setTextElideMode(Qt.ElideRight)
         tree.setExpandsOnDoubleClick(False)
         tree.header().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         tree.header().setStretchLastSection(False)
         tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
-        for column, width in enumerate((122, 102, 188, 180), 1):
+        for column, width in enumerate((108, 111, 203, 201), 1):
             tree.setColumnWidth(column, width)
         tree.itemClicked.connect(self._toggle_group)
-        tree.itemChanged.connect(self._update_counts)
-        tree.itemExpanded.connect(self.fold_label)
-        tree.itemCollapsed.connect(self.fold_label)
+        tree.itemChanged.connect(self.filter_rows)
+        tree.itemExpanded.connect(self._fold_changed)
+        tree.itemCollapsed.connect(self._fold_changed)
+        self.detail = QPlainTextEdit()
+        self.detail.setReadOnly(True)
+        self.detail.setStyleSheet("QPlainTextEdit {padding: 2px 6px;}")
+        self.detail.setFixedHeight(self.fontMetrics().lineSpacing() * 2 + 18)
+        self.detail.hide()
+        layout.addWidget(self.detail)
+        tree.currentItemChanged.connect(self._show_detail)
         self.empty = EmptyState(tree, "扫描后可核对 Codex 内容", "terminal")
+
+    def _fold_changed(self, *_):
+        self.fold_label()
+        self._show_detail()
+        self.changed.emit()
+
+    def _show_detail(self, *_):
+        item = self.tree.currentItem()
+        if not item or not item.parent() or item.isHidden() or not item.parent().isExpanded():
+            self.detail.hide()
+            return
+        i = item.data(0, Qt.UserRole)
+        row = self.rows[i]
+        action = self.actions[i]
+        if action and row["kind"] == "聊天":
+            text = review_line(row, row["choices"][action][0])
+        else:
+            text = row["title"] + " · " + row.get("name_reason", row["status"])
+        self.detail.setPlainText(text + "\n" + row["tip"].replace("\n", "    ·    "))
+        self.detail.show()
 
     def _toggle_group(self, item, column):
         if item.childCount():
@@ -169,9 +260,13 @@ class Selection(QWidget):
         item = QTreeWidgetItem(
             group, [row["title"], when, amount, row["status"], action or ("" if opts else "跳过")]
         )
+        item.setData(0, Qt.UserRole, i)
         self.items.append(item)
+        self._render(i)
         self.search_text.append(
-            " ".join(row[key] for key in ("title", "project", "status", "tip")).casefold()
+            " ".join(
+                row.get(key, "") for key in ("title", "project", "status", "tip", "name_reason")
+            ).casefold()
         )
         tip = [row["title"], *notes, row["status"], row["tip"]]
         tooltip = (
@@ -200,14 +295,54 @@ class Selection(QWidget):
             combo.currentIndexChanged.connect(lambda index: self._decide(i, index))
             self.tree.setItemWidget(item, 4, combo)
 
+    def _render(self, i):
+        item, row, action = self.items[i], self.rows[i], self.actions[i]
+        options = row["choices"]
+        item.setText(3, row["status"].replace("，请选方向", "") if action else row["status"])
+        if not options:
+            # Keep retry times and skip reasons in view at the minimum window size.
+            lines = []
+            for piece in row["status"].splitlines():
+                if self.fontMetrics().horizontalAdvance(piece) < self.tree.columnWidth(3) - 10:
+                    lines.append(piece)
+                else:
+                    lines.extend(textwrap.wrap(piece, 13))
+            item.setText(3, "\n".join(lines))
+            item.setSizeHint(
+                0, QSize(1, max(40, self.fontMetrics().lineSpacing() * len(lines) + 12))
+            )
+            return
+        if row["kind"] != "聊天":
+            return
+        job = options[action][0] if action else next(iter(options.values()))[0]
+        amount = chat_meta(row, action or next(iter(options)))[1]
+        if row.get("name_reason"):
+            title, times = rename_cells(row, job, action)
+            item.setText(0, title)
+            item.setText(3, times)
+            if not job.get("metadata_only"):
+                amount = change_kind(job) + "\n" + amount
+        if len(options) > 1:
+            if not job.get("metadata_only"):
+                amount = change_kind(job) + "\n正文取" + LABEL[job["side"]]
+            elif not action:
+                amount += "\n请选方向"
+            if action and not row.get("name_reason"):
+                item.setText(3, "移入 " + job["project"] if job.get("project") else "移出项目")
+        else:
+            item.setText(4, "\n".join(directions(job)) or action)
+        item.setText(2, amount)
+        lines = max(item.text(k).count("\n") + 1 for k in range(5))
+        if lines > 1:
+            item.setSizeHint(0, QSize(1, self.fontMetrics().lineSpacing() * lines + 15))
+
     def _decide(self, i, index):
         item = self.items[i]
         combo = self.tree.itemWidget(item, 4)
         self.actions[i] = combo.currentText() if index else ""
         with QSignalBlocker(self.tree):
-            status = self.rows[i]["status"]
-            item.setText(3, status.replace("，请选方向", "") if index else status)
-            item.setText(2, chat_meta(self.rows[i], self.actions[i])[1])
+            self.tree.setCurrentItem(item)
+            self._render(i)
             if index:
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(0, Qt.Checked)
@@ -229,14 +364,18 @@ class Selection(QWidget):
                     and (
                         not self.direction.currentIndex()
                         or direction == self.direction.currentText()
+                        or (
+                            self.direction.currentText() == "已勾选"
+                            and self.items[i].checkState(0) == Qt.Checked
+                        )
                     )
                     and term in self.search_text[i]
                 )
                 self.items[i].setHidden(not match)
             if (term or self.direction.currentText() == "跳过") and "暂时跳过" in self.groups:
                 self.groups["暂时跳过"].setExpanded(True)
-        self.fold_label()
         self._update_counts()
+        self.fold_label()
 
     def _update_counts(self):
         matched = 0
@@ -253,6 +392,7 @@ class Selection(QWidget):
                 group.setText(0, f"{name}    ·    {len(matches)} 项    ·    已选 {picked}")
         self.empty.setText("没有符合筛选条件的条目" if self.rows else "当前范围没有可列出的项目")
         self.empty.setVisible(not matched)
+        self._show_detail()
         self.changed.emit()
 
     def choose(self, on):
@@ -260,10 +400,13 @@ class Selection(QWidget):
             for i, item in enumerate(self.items):
                 if not self.actions[i] or item.isHidden() or not item.parent().isExpanded():
                     continue
-                if on and self.rows[i]["kind"] == "完整记忆":
+                if on and (
+                    self.rows[i]["kind"] == "完整记忆"
+                    or (not self.rows[i]["checked"] and len(self.rows[i]["choices"]) == 1)
+                ):
                     continue
                 item.setCheckState(0, Qt.Checked if on else Qt.Unchecked)
-        self._update_counts()
+        self.filter_rows()
 
     def selected(self):
         return [
@@ -272,17 +415,46 @@ class Selection(QWidget):
             if self.actions[i] and self.items[i].checkState(0) == Qt.Checked
         ]
 
-    def hidden_count(self):
-        return sum(self.items[i].isHidden() for i, _, _ in self.selected())
+    def hidden_count(self, *, folded=False):
+        return sum(
+            self.items[i].isHidden() or (folded and not self.items[i].parent().isExpanded())
+            for i, _, _ in self.selected()
+        )
+
+    def keep_visible(self):
+        # Never create a new selection, even if the only visible row is full memory.
+        with QSignalBlocker(self.tree):
+            for i, _, _ in self.selected():
+                item = self.items[i]
+                if item.isHidden() or not item.parent().isExpanded():
+                    item.setCheckState(0, Qt.Unchecked)
+        self.filter_rows()
+
+    def review(self, mode):
+        with (
+            QSignalBlocker(self.find),
+            QSignalBlocker(self.kind),
+            QSignalBlocker(self.direction),
+            QSignalBlocker(self.tree),
+        ):
+            self.find.clear()
+            self.kind.setCurrentIndex(0)
+            self.direction.setCurrentText(mode)
+            self.tree.expandAll()
+        self.filter_rows()
+        self.tree.scrollToTop()
 
     def toggle_all(self):
-        if any(g.isExpanded() for g in self.groups.values()):
-            self.tree.collapseAll()
-        else:
-            self.tree.expandAll()
-        self.fold_label()
+        with QSignalBlocker(self.tree):
+            if any(g.isExpanded() and not g.isHidden() for g in self.groups.values()):
+                self.tree.collapseAll()
+            else:
+                self.tree.expandAll()
+        self._fold_changed()
 
     def fold_label(self, *_):
         self.fold.setText(
-            "收起全部" if any(g.isExpanded() for g in self.groups.values()) else "展开全部"
+            "收起全部"
+            if any(g.isExpanded() and not g.isHidden() for g in self.groups.values())
+            else "展开全部"
         )

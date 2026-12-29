@@ -94,11 +94,24 @@ class DesktopReview(QWidget):
 
     def clear(self):
         self.picks = {}
+        self.entries = {}
         self.tree.clear()
         self.hint.clear()
 
     def actions(self):
         return {k: b.currentData() for k, b in self.picks.items() if b.currentData() != "skip"}
+
+    def locate(self, keys):
+        """Cycle through the current decisions without resetting any picker."""
+        rows = [self.entries[k] for k in keys if k in self.entries]
+        if not rows:
+            return
+        current = self.tree.currentItem()
+        row = rows[(rows.index(current) + 1) % len(rows)] if current in rows else rows[0]
+        row.parent().setExpanded(True)
+        self.tree.setCurrentItem(row)
+        self.tree.scrollToItem(row, QTreeWidget.PositionAtCenter)
+        self.tree.setFocus()
 
     def group(self, title, n, expand=False):
         row = QTreeWidgetItem(self.tree, [title + "   " + str(n)])
@@ -146,6 +159,7 @@ class DesktopReview(QWidget):
                     row.setForeground(0, QColor(color))
                 self.tree.setItemWidget(row, 3, b)
                 self.picks[k] = b
+                self.entries[k] = row
                 b.currentIndexChanged.connect(lambda *_: self.changed.emit())
         if p.get("moves"):
             parent = self.group("改名与移动", len(p["moves"]), True)

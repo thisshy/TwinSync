@@ -85,6 +85,24 @@ class ZhijiUI(unittest.TestCase):
         self.assertTrue(any("清空" in x.text() for x in dialog.findChildren(QLabel)))
         buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
         self.assertTrue(buttons["取消"].isDefault())
+        clear = buttons["清空台式机的 1 项知己记录"]
+        self.assertFalse(clear.autoDefault())
+        self.assertEqual(clear.objectName(), "danger")
+
+    def test_empty_source_preview_names_target_and_count(self):
+        data = plan()
+        data["views"]["laptop"]["groups"].clear()
+        dialog = self.open_dialog(data)
+        self.assertEqual(dialog.buttons["laptop"].text(), "预览覆盖台式机")
+        self.assertEqual(dialog.buttons["desktop"].text(), "预览覆盖笔记本")
+        self.assertIn("清空台式机全部 1 项", dialog.status.text())
+        self.zj.apply.assert_not_called()
+
+    def test_only_markers_does_not_say_clear(self):
+        summary = plan(changes={"thread:t": {"desktop": ["x", 1], "laptop": None}})
+        dialog = ui.OverwriteDialog(None, "laptop", summary["directions"]["laptop"], True)
+        self.addCleanup(dialog.close)
+        buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
         self.assertFalse(buttons["确认覆盖台式机"].autoDefault())
 
     def test_issue_and_error_require_a_new_preview(self):

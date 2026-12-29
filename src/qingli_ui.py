@@ -13,11 +13,39 @@ from PySide6.QtWidgets import (
 )
 
 import qingli_sync as calendar
-from appearance import button, label, mark, panel, recolor_buttons
+from appearance import button, label, mark, panel, recolor_buttons, tone
 from cx_dialog import Work
 from motion import FlowBar, dissolve
 from qingli_calendar import ANNIVERSARY
 from sync import LABEL
+
+DELETED = {"已删除日程", "已清除纪念日", "已删除"}
+
+
+def comparison(uid, versions):
+    # The worker sends human-readable summaries only. Keep unfamiliar formats intact.
+    lines = [text.split("\n") for text in versions]
+    if any(text in DELETED for text in versions):
+        return lines, set(), "删除与保留"
+    changed = {
+        i
+        for i in range(max(map(len, lines)))
+        if len({v[i] if i < len(v) else None for v in lines}) > 1
+    }
+    if not changed:
+        return lines, changed, "摘要相同，请在晴历中核对"
+    if uid == ANNIVERSARY:
+        fields = "纪念日日期"
+    elif all(len(v) == 4 and v[3].startswith("完成日期") for v in lines):
+        names = ["标题", "时间", "日程选项", "完成日期"]
+        properties = [v[2].split(" · ") for v in lines]
+        if all(len(v) == 4 for v in properties):
+            parts = ("类型", "分类", "重复", "提醒")
+            names[2] = "、".join(parts[i] for i, (a, b) in enumerate(zip(*properties)) if a != b)
+        fields = "、".join(names[i] for i in sorted(changed))
+    else:
+        fields = "、".join(f"第 {i + 1} 行" for i in sorted(changed))
+    return lines, changed, "不同项  ·  " + fields
 
 
 class ReviewDialog(QDialog):
@@ -26,11 +54,12 @@ class ReviewDialog(QDialog):
     def __init__(self, parent, details):
         super().__init__(parent)
         self.setWindowTitle("晴历  ·  核对冲突")
-        self.resize(680, min(630, 182 + 192 * len(details["desktop"])))
+        self.resize(680, min(600, 134 + 172 * len(details["desktop"])))
         self.groups = {}
         v = QVBoxLayout(self)
         v.setContentsMargins(18, 16, 18, 16)
-        v.addWidget(label("两端都修改了同一项，请选择要保留的版本。", "strong"))
+        self.progress = label("", "strong")
+        v.addWidget(self.progress)
         area = QScrollArea()
         area.setWidgetResizable(True)
         area.setFrameShape(QFrame.NoFrame)
@@ -40,9 +69,12 @@ class ReviewDialog(QDialog):
         for i, uid in enumerate(details["desktop"], 1):
             item, stack = panel("card", 12, 6)
             rows.addWidget(item)
-            stack.addWidget(
-                label(f"{i}   " + ("恋爱纪念日" if uid == ANNIVERSARY else "日程与待办"), "strong")
-            )
+            texts = [details[side][uid] for side in calendar.SIDES]
+            lines, changed, difference = comparison(uid, texts)
+            kind = "恋爱纪念日" if uid == ANNIVERSARY else "日程与待办"
+            title = label(f"{i}   {kind}     {difference}", "strong")
+            title.setWordWrap(True)
+            stack.addWidget(title)
             versions = QHBoxLayout()
             stack.addLayout(versions)
             group = QButtonGroup(self)
@@ -50,13 +82,23 @@ class ReviewDialog(QDialog):
             for idx, side in enumerate(calendar.SIDES):
                 col = QVBoxLayout()
                 versions.addLayout(col, 1)
-                pick = QRadioButton("保留" + LABEL[side] + "版本")
+                deleted = texts[idx] in DELETED
+                action = f"保留删除结果（{LABEL[side]}）" if deleted else f"保留{LABEL[side]}版本"
+                pick = QRadioButton(action)
+                pick.setAccessibleDescription(texts[idx])
                 group.addButton(pick, idx)
                 col.addWidget(pick)
-                description = label(details[side][uid], "sub")
-                description.setWordWrap(True)
-                description.setTextInteractionFlags(Qt.TextSelectableByMouse)
-                col.addWidget(description)
+                for line, value in enumerate(lines[idx]):
+                    highlight = deleted or line in changed
+                    description = label(value, "strong" if highlight else "sub")
+                    if highlight:
+                        fg, bg = tone(5 if deleted else 1)
+                        description.setStyleSheet(
+                            f"color:#{fg};background:#{bg};padding:3px;border-radius:4px"
+                        )
+                    description.setWordWrap(True)
+                    description.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                    col.addWidget(description)
                 col.addStretch()
             group.idToggled.connect(self.update_button)
         rows.addStretch()
@@ -69,14 +111,19 @@ class ReviewDialog(QDialog):
         cancel.clicked.connect(self.reject)
         actions.addWidget(cancel)
         self.accept_btn = button("确认选择", "check", "primary")
-        self.accept_btn.setEnabled(False)
+        self.update_button()
         self.accept_btn.clicked.connect(self.accept)
         actions.addWidget(self.accept_btn)
         v.addLayout(actions)
         recolor_buttons(self)
 
     def update_button(self):
-        self.accept_btn.setEnabled(all(group.checkedId() >= 0 for group in self.groups.values()))
+        total = len(self.groups)
+        remaining = sum(group.checkedId() < 0 for group in self.groups.values())
+        self.progress.setText(
+            f"共 {total} 处冲突    ·    已选 {total - remaining}    ·    待选择 {remaining}"
+        )
+        self.accept_btn.setEnabled(remaining == 0)
 
     def choices(self):
         return {
@@ -91,7 +138,7 @@ class QingLiDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("TwinSync  ·  晴历同步")
         self.setMinimumWidth(510)
-        self.resize(588, 400)
+        self.resize(600, 464)
         self.work = self.plan = None
         self.phone_changed = False
         layout = QVBoxLayout(self)
@@ -131,6 +178,7 @@ class QingLiDialog(QDialog):
             col.setSpacing(4)
             col.addWidget(label(name, "small"), 0, Qt.AlignHCenter)
             self.counters[key] = label("—", "strong")
+            self.counters[key].setAlignment(Qt.AlignCenter)
             col.addWidget(self.counters[key], 0, Qt.AlignHCenter)
             row.addLayout(col, 1)
         layout.addWidget(categories)
@@ -236,6 +284,7 @@ class QingLiDialog(QDialog):
         if error or not data:
             self.plan = None
             self.route.clear()
+            self.go.setText("同步晴历")
             for card in self.cards.values():
                 card.setText("待重新检查")
             for counter in self.counters.values():
@@ -260,12 +309,19 @@ class QingLiDialog(QDialog):
                 card.setText(f"待接收 {count} 项更新")
             else:
                 card.setText("无需接收更新")
+        conflicts = plan["conflicts"]
+        anniversary = int(ANNIVERSARY in conflicts)
+        per_kind = {"anniversary": anniversary, "agenda": len(conflicts) - anniversary}
         for kind, counter in self.counters.items():
             count = plan["counts"].get(kind, 0)
             if ("cycle" if kind == "cycle" else "calendar") in plan["issues"]:
                 counter.setText("已跳过")
             else:
-                counter.setText(f"{count} 项更新" if count else "已一致")
+                value = f"{count} 项更新" if count else "已一致"
+                if n := per_kind.get(kind):
+                    state = "已选择" if self.choices else "待确认"
+                    value += f"\n{n} 处冲突{state}"
+                counter.setText(value)
         pending = any(plan["pending"].values())
         self.go.setText("同步晴历")
         if not plan["pending"]:
@@ -276,7 +332,7 @@ class QingLiDialog(QDialog):
                 text += "周期记录有不同版本，请在晴历中核对。"
         elif plan["conflicts"] and not self.choices:
             text = f"有 {len(plan['conflicts'])} 处冲突，请先选择要保留的版本。"
-            self.go.setText("核对冲突")
+            self.go.setText(f"核对冲突（{len(conflicts)}）")
         elif self.choices:
             text = "已选好保留版本，点击「同步晴历」确认写入。"
         elif pending:

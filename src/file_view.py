@@ -1,7 +1,7 @@
 """File preview. A checkbox always belongs to a stable path, never a screen row."""
 
 import subprocess
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from functools import lru_cache
 from html import escape
@@ -162,6 +162,43 @@ class FilePaint(QStyledItemDelegate):
         painter.restore()
 
 
+class FileTotals:
+    """Partition selected rows once. A renamed and edited file is still one operation."""
+
+    def __init__(self):
+        self.actions = Counter()
+        self.sent = Counter()
+        self.sizes = Counter()
+
+    def add(self, record, delta):
+        _, side, amount, _, action, *_ = record
+        self.actions[action] += delta
+        if action not in ("改名", "移动", "新建目录"):
+            self.sent[side] += delta
+            self.sizes[side] += delta * amount
+
+    @property
+    def moves(self):
+        return self.actions["改名"] + self.actions["移动"]
+
+    @property
+    def edited(self):
+        return self.actions["改名并更新"] + self.actions["移动并更新"]
+
+    def labels(self):
+        result = []
+        for key, count in (
+            ("新增", self.actions["新增"]),
+            ("覆盖", self.actions["直接覆盖"]),
+            ("改名或移动", self.moves),
+            ("改名或移动并更新", self.edited),
+            ("新建目录", self.actions["新建目录"]),
+        ):
+            if count:
+                result.append(f"{key} {count:,}")
+        return result
+
+
 class FileList(QTableWidget):
     changed = Signal()
 
@@ -194,7 +231,8 @@ class FileList(QTableWidget):
         self.grouped = False
         self.collapsed = set()
         self.rows = []
-        self.groups = {}
+        self.setAccessibleName("文件操作清单，空格切换勾选")
+        self._reset_index()
         self.filters = ("", 0, 0, 0)
         self.plan = None
         self.cellClicked.connect(self.toggle)
@@ -203,14 +241,25 @@ class FileList(QTableWidget):
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self.menu)
 
+    def _reset_index(self):
+        # Screen indices are rebuilt from stable path keys after sorting or regrouping.
+        self.records = {}
+        self.groups = {}
+        self.group_stats = {}
+        self.folders = {}
+        self.marked = set()
+        self.visible = set()
+        self.hidden_count = 0
+        self.totals = FileTotals()
+
     def clear_plan(self):
         self.plan = None
         self.rows.clear()
-        self.groups.clear()
+        self._reset_index()
         self.clearSpans()
         self.setRowCount(0)
 
-    def load(self, plan, grouped):
+    def load(self, plan, grouped, checks=None):
         self.clear_plan()
         self.plan = plan
         self.grouped = grouped
@@ -223,7 +272,7 @@ class FileList(QTableWidget):
             self.add(key, side, plan["files"][side][key][1], action)
         for key, dst in plan["dirs"]:
             self.add(key, fc.PEER[dst], 0, "新建目录")
-        self.rebuild()
+        self.rebuild(checks)
 
     def add(self, key, side, n, action, old=""):
         ext = PurePosixPath(key).suffix.lower().lstrip(".")
@@ -241,13 +290,13 @@ class FileList(QTableWidget):
         self.rows.append((key, side, n, kind, action, old, ext))
 
     def checks(self):
-        return {data[0]: self.item(i, 0).checkState() == Qt.Checked for i, data in self.entries()}
+        return {rec[0]: i in self.marked for i, rec in self.records.items()}
 
     def entries(self):
-        for i in range(self.rowCount()):
-            item = self.item(i, 0)
-            if item and (data := item.data(DATA)):
-                yield i, data
+        return ((i, rec[:4]) for i, rec in self.records.items())
+
+    def checked(self):
+        return [(i, rec[:4]) for i, rec in self.records.items() if i in self.marked]
 
     def recolor(self):
         with QSignalBlocker(self):
@@ -263,14 +312,18 @@ class FileList(QTableWidget):
         self.sort_col = col
         self.rebuild()
 
-    def rebuild(self):
-        checks = self.checks()
+    def rebuild(self, checks=None):
+        if checks is None:
+            checks = self.checks()
+        focus = self.records.get(self.currentRow())
+        scroll = self.verticalScrollBar().value()
+        focus_index = None
         with QSignalBlocker(self):
             self.setUpdatesEnabled(False)
             try:
                 self.clearSpans()
                 self.setRowCount(0)
-                self.groups.clear()
+                self._reset_index()
                 groups = defaultdict(list)
                 for record in self.rows:
                     groups[(record[0].rpartition("/")[0] or "桌面") if self.grouped else ""].append(
@@ -302,7 +355,16 @@ class FileList(QTableWidget):
                             ]
 
                         records.sort(key=sort_key, reverse=self.reverse)
-                    for key, side, n, kind, action, old, ext in records:
+                    for record in records:
+                        key, side, n, kind, action, old, ext = record
+                        self.records[i] = record
+                        if self.grouped:
+                            self.folders[i] = group
+                        if focus and key == focus[0]:
+                            focus_index = i
+                        if checks.get(key, True):
+                            self.marked.add(i)
+                            self.totals.add(record, 1)
                         desc = LABEL[side] + "  →  " + LABEL[fc.PEER[side]]
                         raw = old + "  →  " + key if old else key
                         amount = (
@@ -317,9 +379,7 @@ class FileList(QTableWidget):
                         ]
                         cells[0].setData(DATA, (key, side, n, kind))
                         cells[0].setForeground(QColor("#" + tone(0 if side == "desktop" else 1)[0]))
-                        cells[0].setCheckState(
-                            Qt.Checked if checks.get(key, True) else Qt.Unchecked
-                        )
+                        cells[0].setCheckState(Qt.Checked if i in self.marked else Qt.Unchecked)
                         title, folder = path_lines(key, old)
                         if group and (not old or key.rpartition("/")[0] == old.rpartition("/")[0]):
                             folder = ""
@@ -345,13 +405,18 @@ class FileList(QTableWidget):
                     )
             finally:
                 self.setUpdatesEnabled(True)
+        self.visible = set(self.records)
         self.apply_filter(*self.filters)
+        if focus_index is not None:
+            self.setCurrentCell(focus_index, 0)
+        if scroll:
+            self.verticalScrollBar().setValue(scroll)
 
     def match(self, i):
-        key, side, n, t = self.item(i, 0).data(DATA)
+        key, side, n, t, _, old, _ = self.records[i]
         term, di, kind, weight = self.filters
         return (
-            term in self.item(i, 1).text().casefold()
+            (not term or term in key.casefold() or term in old.casefold())
             and (not di or side == ("desktop" if di == 1 else "laptop"))
             and (not kind or kind == t)
             and (
@@ -360,36 +425,47 @@ class FileList(QTableWidget):
             )
         )
 
+    def _group_header(self, name):
+        index, _ = self.groups[name]
+        matches, amount, checked = self.group_stats[name]
+        item = self.item(index, 0)
+        if not matches:
+            self.setRowHidden(index, True)
+            return
+        self.setRowHidden(index, False)
+        item.setCheckState(
+            Qt.Unchecked
+            if not checked
+            else Qt.Checked
+            if checked == len(matches)
+            else Qt.PartiallyChecked
+        )
+        folded = name in self.collapsed and not any(self.filters)
+        item.setText(
+            ("   ▸    " if folded else "   ▾    ")
+            + display_path(name)
+            + f"      {len(matches):,} 项   ·   {size(amount)}    ·    已选 {checked:,}"
+        )
+
     def apply_filter(self, *values):
         self.filters = values
+        active = any(values)
+        wanted = set(self.records) if not active else {i for i in self.records if self.match(i)}
         with QSignalBlocker(self):
-            if not self.grouped:
-                for i, _ in self.entries():
-                    self.setRowHidden(i, not self.match(i))
-            for name, (index, rows) in self.groups.items():
-                matched = []
-                folded = name in self.collapsed and not any(values)
-                for i in rows:
-                    matches = self.match(i)
-                    if matches:
-                        matched.append(i)
-                    self.setRowHidden(i, folded or not matches)
-                self.setRowHidden(index, not matched)
-                item = self.item(index, 0)
-                count = sum(self.item(i, 0).checkState() == Qt.Checked for i in matched)
-                amount = sum(self.item(i, 0).data(DATA)[2] for i in matched)
-                item.setCheckState(
-                    Qt.Unchecked
-                    if not count
-                    else Qt.Checked
-                    if count == len(matched)
-                    else Qt.PartiallyChecked
-                )
-                item.setText(
-                    ("   ▸    " if folded else "   ▾    ")
-                    + display_path(name)
-                    + f"      {len(matched)} 项   ·   {size(amount)}    ·    已选 {count}"
-                )
+            for name, (_, rows) in self.groups.items():
+                matched = set(rows).intersection(wanted) if active else set(rows)
+                self.group_stats[name] = [
+                    matched,
+                    sum(self.records[i][2] for i in matched),
+                    len(self.marked.intersection(matched)),
+                ]
+                if not active and name in self.collapsed:
+                    wanted.difference_update(matched)
+                self._group_header(name)
+            for row in self.visible ^ wanted:
+                self.setRowHidden(row, row not in wanted)
+            self.visible = wanted
+            self.hidden_count = len(self.marked) - len(wanted & self.marked)
         self.changed.emit()
 
     def mousePressEvent(self, event):
@@ -406,20 +482,48 @@ class FileList(QTableWidget):
     def on_check(self, item):
         if item.column() != 0:
             return
-        if name := item.data(GROUP):
-            self.select_rows(
-                (i for i in self.groups[name][1] if self.match(i)), item.checkState() == Qt.Checked
-            )
-        elif self.grouped:
-            self.apply_filter(*self.filters)
+        on = item.checkState() == Qt.Checked
+        name = item.data(GROUP)
+        if name:
+            self.select_rows(self.group_stats[name][0], on)
         else:
-            self.changed.emit()
+            self.select_rows((item.row(),), on)
 
     def select_rows(self, indices, on):
+        # Checkbox changes do not alter the filter. Update only their rows and parent groups.
+        dirty = set()
+        delta = 1 if on else -1
         with QSignalBlocker(self):
             for i in indices:
+                if i not in self.records or (i in self.marked) == on:
+                    continue
+                if on:
+                    self.marked.add(i)
+                else:
+                    self.marked.discard(i)
                 self.item(i, 0).setCheckState(Qt.Checked if on else Qt.Unchecked)
-        self.apply_filter(*self.filters)
+                self.totals.add(self.records[i], delta)
+                if i not in self.visible:
+                    self.hidden_count += delta
+                if self.grouped:
+                    name = self.folders[i]
+                    if i in self.group_stats[name][0]:
+                        self.group_stats[name][2] += delta
+                        dirty.add(name)
+            for name in dirty:
+                self._group_header(name)
+        self.changed.emit()
+
+    def select_matching(self):
+        if self.visible and any(self.filters):
+            with QSignalBlocker(self):
+                self.select_rows(self.marked - self.visible, False)
+                self.select_rows(self.visible, True)
+            self.changed.emit()
+
+    def keep_visible(self):
+        if self.visible:
+            self.select_rows(self.marked - self.visible, False)
 
     def toggle_all(self):
         self.collapsed = set() if set(self.groups) <= self.collapsed else set(self.groups)
@@ -526,10 +630,12 @@ class FileList(QTableWidget):
             )
 
     def select_only(self, index):
+        if index not in self.records:
+            return
         with QSignalBlocker(self):
-            for i, _ in self.entries():
-                self.item(i, 0).setCheckState(Qt.Checked if i == index else Qt.Unchecked)
-        self.apply_filter(*self.filters)
+            self.select_rows(self.marked - {index}, False)
+            self.select_rows((index,), True)
+        self.changed.emit()
 
     def show_info(self, i, key):
         old = self.item(i, 1).data(GROUP)

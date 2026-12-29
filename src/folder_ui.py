@@ -3,6 +3,7 @@
 from pathlib import Path, PureWindowsPath
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLineEdit,
     QMessageBox,
+    QPushButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -21,7 +23,7 @@ from PySide6.QtWidgets import (
 
 import core as c
 import folder_roots as roots
-from appearance import button, icon, label, panel, recolor_buttons, section, tone
+from appearance import EmptyState, button, icon, label, panel, recolor_buttons, section, tone
 
 
 class AddFolder(QDialog):
@@ -29,12 +31,13 @@ class AddFolder(QDialog):
         super().__init__(parent)
         self.info = info
         self.setWindowTitle("添加文件夹")
-        self.setMinimumWidth(540)
+        self.setMinimumWidth(490)
+        self.resize(570, 350)
         main = QVBoxLayout(self)
         main.setContentsMargins(20, 18, 20, 18)
         main.setSpacing(14)
         main.addLayout(section("添加桌面以外的文件夹", "folder", 1))
-        hint = label("选择本机文件夹。另一端默认使用相同路径，也可单独修改。", "sub")
+        hint = label("选择本机文件夹，再核对另一台电脑上的路径。两端路径可以不同。", "sub")
         hint.setWordWrap(True)
         main.addWidget(hint)
         form = QFormLayout()
@@ -53,12 +56,17 @@ class AddFolder(QDialog):
         choose.clicked.connect(self.browse)
         row.addWidget(choose)
         form.addRow(roots.LABEL[c.SIDE] + "（本机）", row)
+        self.path_hint = label("等待选择本机文件夹", "small")
+        self.paths[c.OTHER].setAccessibleName(roots.LABEL[c.OTHER] + "路径")
+        self.paths[c.SIDE].setAccessibleName(roots.LABEL[c.SIDE] + "本机路径")
+        self.paths[c.OTHER].setPlaceholderText("可单独填写对端路径")
         form.addRow(roots.LABEL[c.OTHER], self.paths[c.OTHER])
+        form.addRow("", self.path_hint)
         form.addRow("显示名称", self.title)
         box, fields = panel(pad=16)
         fields.addLayout(form)
         main.addWidget(box)
-        note = label("只添加同步范围。对端目录不存在时，在确认文件同步后才会创建。", "small")
+        note = label("添加后只调整同步范围。确认文件同步时才会创建缺失的对端目录。", "small")
         note.setWordWrap(True)
         main.addWidget(note)
         actions = QHBoxLayout()
@@ -77,6 +85,13 @@ class AddFolder(QDialog):
 
     def custom_path(self, text):
         self.path_edited = bool(text)
+        self.describe_path("自定义路径，待核对" if text else "请填写对端路径")
+
+    def describe_path(self, note):
+        if note != self.path_hint.text() and self.isVisible() and QAccessible.isActive():
+            QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(self.path_hint, note))
+        self.path_hint.setText(note)
+        self.paths[c.OTHER].setAccessibleDescription(note)
 
     def browse(self):
         path = QFileDialog.getExistingDirectory(
@@ -97,6 +112,7 @@ class AddFolder(QDialog):
             except ValueError:
                 other = ""
             self.paths[c.OTHER].setText(other)
+            self.describe_path("自动填入，待核对" if other else "请先填写有效的本机路径")
 
     def submit(self):
         try:
@@ -126,7 +142,7 @@ class Scopes(QDialog):
         super().__init__(win)
         self.setWindowTitle("选择同步目录")
         self.resize(980, 630)
-        self.setMinimumSize(760, 480)
+        self.setMinimumSize(660, 460)
         self.win = win
         self.cached = win.prefs.get("peer_directory_list", {})
         self.info = {c.SIDE: roots.scope_info()}
@@ -148,10 +164,24 @@ class Scopes(QDialog):
         self.reload = button("刷新目录", "scan")
         self.reload.clicked.connect(self.fetch)
         title.addWidget(self.reload)
-        self.add = button("＋ 添加文件夹", "", "primary")
+        self.add = button("添加文件夹", "folder", "primary")
         self.add.clicked.connect(self.add_folder)
         title.addWidget(self.add)
         v.addLayout(title)
+        filters = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索目录名称或两端路径")
+        self.search.setAccessibleName("搜索目录名称或两端路径")
+        self.search.setClearButtonEnabled(True)
+        filters.addWidget(self.search, 1)
+        self.custom = QCheckBox("只看自定义")
+        self.single = QCheckBox("仅一端存在")
+        filters.addWidget(self.custom)
+        filters.addWidget(self.single)
+        self.reset_filters = button("清除筛选")
+        self.reset_filters.clicked.connect(self.clear_filters)
+        filters.addWidget(self.reset_filters)
+        v.addLayout(filters)
         select = QHBoxLayout()
         self.all = QCheckBox("全部目录（含今后新增的桌面目录）")
         self.all.setChecked(not self.chosen)
@@ -162,6 +192,7 @@ class Scopes(QDialog):
         select.addWidget(self.count)
         v.addLayout(select)
         self.tree = tree = QTreeWidget()
+        tree.setAccessibleName("同步目录。空格勾选，右方向键展开目录")
         tree.setColumnCount(4)
         tree.setHeaderLabels(["目录", "台式机", "笔记本", "状态"])
         tree.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -169,7 +200,7 @@ class Scopes(QDialog):
         tree.header().setStretchLastSection(False)
         tree.header().setSectionResizeMode(1, QHeaderView.Stretch)
         tree.header().setSectionResizeMode(2, QHeaderView.Stretch)
-        tree.setColumnWidth(0, 284)
+        tree.setColumnWidth(0, 230)
         tree.setColumnWidth(3, 95)
         tree.setUniformRowHeights(True)
         tree.setAlternatingRowColors(True)
@@ -177,21 +208,33 @@ class Scopes(QDialog):
         tree.itemChanged.connect(self.toggle)
         tree.currentItemChanged.connect(self.inspect)
         v.addWidget(tree, 1)
+        self.empty = EmptyState(tree, "没有匹配的目录")
+        self.search.textChanged.connect(self.filter)
+        self.custom.toggled.connect(self.filter)
+        self.single.toggled.connect(self.filter)
         self.detail = label("", "small")
-        self.detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.detail.setWordWrap(True)
         v.addWidget(self.detail)
-        apps = label(
-            "晴历、知己和 Codex 仅展示数据目录，请从主窗口单独同步，不参与「全部目录」。",
-            "small",
-        )
-        apps.setWordWrap(True)
-        v.addWidget(apps)
+        self.paths = {}
+        self.copy_buttons = {}
+        for side in roots.SIDES:
+            row = QHBoxLayout()
+            row.addWidget(label(roots.LABEL[side], "sub"))
+            path = self.paths[side] = QLineEdit()
+            path.setReadOnly(True)
+            path.setAccessibleName(roots.LABEL[side] + "完整路径")
+            path.setPlaceholderText("选择一行查看完整路径")
+            row.addWidget(path, 1)
+            copy = self.copy_buttons[side] = button("复制路径")
+            copy.setAccessibleName("复制" + roots.LABEL[side] + "路径")
+            copy.clicked.connect(lambda _, s=side: self.copy_path(s))
+            row.addWidget(copy)
+            v.addLayout(row)
         footer = QHBoxLayout()
         self.clear = button("清空勾选")
         self.clear.clicked.connect(lambda: self.set_all(False))
         footer.addWidget(self.clear)
-        self.remove = button("移除关联")
+        self.remove = button("解除关联")
         self.remove.setToolTip("只取消自定义目录的同步关联，两端文件均保留")
         self.remove.clicked.connect(self.remove_folder)
         footer.addWidget(self.remove)
@@ -205,6 +248,9 @@ class Scopes(QDialog):
         self.save.clicked.connect(self.submit)
         footer.addWidget(self.save)
         v.addLayout(footer)
+        for control in self.findChildren(QPushButton):
+            control.setAutoDefault(False)
+        self.search.setFocus()
         self.render()
         self.message.setText("对端为上次清单" if self.cached else "仅本机 · 可刷新两端目录")
         recolor_buttons(self)
@@ -248,7 +294,6 @@ class Scopes(QDialog):
                 if item:
                     item.setExpanded(True)
         self.refresh()
-        self.inspect(self.tree.currentItem())
 
     def insert_apps(self):
         for name, symbol in (("晴历", "calendar"), ("知己", "chat"), ("Codex", "branch")):
@@ -322,12 +367,86 @@ class Scopes(QDialog):
     def inspect(self, item, *_):
         key = item.data(0, Qt.UserRole) if item else ""
         self.remove.setEnabled(not self.work and key in self.pairs)
-        if item:
-            self.detail.setText("台式机    " + item.text(1) + "\n笔记本    " + item.text(2))
+        if item and not key:
+            note = "独立手动同步。请从主窗口打开，不参与「全部目录」。"
+        elif key in self.pairs:
+            note = "解除关联只会移出同步范围，两端文件均保留。"
         else:
-            self.detail.setText(
-                "展开普通目录可选子目录，Git 仓库整体同步。选择一行可查看完整路径。\n移除自定义关联只更改同步范围，不会删除文件。"
+            note = "展开普通目录可选子目录。Git 仓库整体同步。晴历、知己和 Codex 单独同步。"
+        self.detail.setText(note)
+        for col, side in enumerate(roots.SIDES, 1):
+            value = item.text(col) if item else ""
+            path = self.paths[side]
+            if path.text() != value:
+                path.setText(value)
+                path.setToolTip(value)
+                path.setCursorPosition(0)
+            copy = self.copy_buttons[side]
+            copy.setText("复制路径")
+            copy.setEnabled(bool(value))
+
+    def copy_path(self, side):
+        path = self.paths[side].text()
+        if path:
+            QApplication.clipboard().setText(path)
+            self.copy_buttons[side].setText("已复制")
+
+    def clear_filters(self):
+        self.search.clear()
+        self.custom.setChecked(False)
+        self.single.setChecked(False)
+
+    def filter(self):
+        # Filter whole roots so a parent never silently checks hidden siblings.
+        term = self.search.text().strip().casefold().replace("/", "\\")
+        custom, single = self.custom.isChecked(), self.single.isChecked()
+        filtered = bool(term or custom or single)
+        self.reset_filters.setEnabled(filtered)
+        for control in (self.all, self.clear):
+            control.setEnabled(not self.work and not filtered)
+            control.setToolTip("清除筛选后可更改全部目录" if filtered else "")
+        hidden = set()
+        visible = 0
+        matched_parents = {
+            key.partition("/")[0]
+            for key, child in self.items.items()
+            if term and "/" in key and any(term in child.text(col).casefold() for col in range(3))
+        }
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            key = item.data(0, Qt.UserRole)
+            show = (
+                (not custom or key in self.pairs)
+                and (not single or item.text(3) in ("仅台式机", "仅笔记本"))
+                and (
+                    not term
+                    or key in matched_parents
+                    or any(term in item.text(col).casefold() for col in range(3))
+                )
             )
+            item.setHidden(not show)
+            if show:
+                visible += 1
+            elif key:
+                hidden.add(key)
+        current = self.tree.currentItem()
+        if current and (
+            current.isHidden() or (current.data(0, Qt.UserRole) or "").partition("/")[0] in hidden
+        ):
+            self.tree.setCurrentItem(None)
+        self.inspect(self.tree.currentItem())
+        self.empty.setText(
+            "请刷新两端目录后核对" if single and len(self.info) < 2 else "没有匹配的目录"
+        )
+        self.empty.setVisible(not visible)
+        chosen = self.folders if self.all.isChecked() else self.chosen
+        omitted = sum(key.partition("/")[0] in hidden for key in chosen)
+        text = f"已选 {len(chosen)} 项"
+        if filtered:
+            text += f"    ·    其中 {omitted} 项被筛选隐藏"
+        else:
+            text += f"    ·    自定义 {len(self.pairs)} 个"
+        self.count.setText(text)
 
     def active(self, key):
         return self.all.isChecked() or any(key == k or key.startswith(k + "/") for k in self.chosen)
@@ -347,8 +466,7 @@ class Scopes(QDialog):
                 else Qt.Unchecked,
             )
         self.tree.blockSignals(prev)
-        n = len(self.folders) if self.all.isChecked() else len(self.chosen)
-        self.count.setText(f"已选 {n} 项    ·    自定义 {len(self.pairs)} 个")
+        self.filter()
 
     def set_all(self, on):
         self.all.blockSignals(True)
@@ -425,6 +543,8 @@ class Scopes(QDialog):
         if not self.all.isChecked():
             self.chosen.add(key)
         self.render()
+        if self.items[key].isHidden():
+            self.clear_filters()
         self.tree.setCurrentItem(self.items[key])
         self.message.setText("点击确定保存，暂不传输文件")
 
@@ -436,7 +556,7 @@ class Scopes(QDialog):
         del self.pairs[key]
         self.chosen = {k for k in self.chosen if k.split("/")[0] != key}
         self.render()
-        self.message.setText("点击确定移除关联，两端文件保留")
+        self.message.setText("点击确定解除关联，两端文件保留")
 
     def fetch(self):
         if self.isVisible() and not self.work:
@@ -460,9 +580,9 @@ class Scopes(QDialog):
 
     def update_controls(self):
         self.cancel.setEnabled(not self.work or self.job != "save")
-        for b in (self.save, self.reload, self.add, self.clear, self.tree, self.all):
+        for b in (self.save, self.reload, self.add, self.tree):
             b.setEnabled(not self.work)
-        self.inspect(self.tree.currentItem())
+        self.filter()
 
     def done_work(self, result):
         data, error = result

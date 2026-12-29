@@ -86,8 +86,9 @@ def older_choices(uid, pair, inv, digests, prior, prior_name, now):
     if moved and prior in {project_hash(i["project"]) for i in pair.values()}:
         project = project_side(x, y, prior, 0)
     name = None
+    reason = ""
     if renamed:
-        name = cx_names.direction(x, y, prior_name)
+        name, reason = cx_names.decision(x, y, prior_name)
         if name and not prior_name:
             stamp = pair[name]["named_at"]
             cutoff = datetime.fromtimestamp(now - DAYS * 86400, UTC).isoformat(
@@ -95,6 +96,7 @@ def older_choices(uid, pair, inv, digests, prior, prior_name, now):
             )
             if not stamp or stamp < cutoff:
                 name = None
+                reason = "无近期改名记录"
     options = {}
     for p in list(OTHER) if moved and not project else [project]:
         if p:
@@ -118,7 +120,75 @@ def older_choices(uid, pair, inv, digests, prior, prior_name, now):
             if n:
                 fields.append(LABEL[n] + "名称")
             options["用" + "、".join(fields)] = [job]
-    return options, bool((moved and not project) or (renamed and not name))
+    return options, bool((moved and not project) or (renamed and not name)), reason
+
+
+def probe_many(node, expected, limits=None, session=None):
+    """One response per ID: digest fields or a reason to skip just this row."""
+    results = {}
+    ids = list(expected)
+    for start in range(0, len(ids), 64):
+        checkpoint(session)
+        batch = {uid: expected[uid] for uid in ids[start : start + 64]}
+        try:
+            if len(batch) == 1:
+                uid, info = next(iter(batch.items()))
+                limit = limits[uid] if limits is not None else None
+                results[uid] = node.cx_probe(uid, info, uid, limit, limit is None)
+            else:
+                bounds = {uid: limits[uid] for uid in batch} if limits is not None else None
+                reply = node.cx_probe_batch(batch, bounds)
+                ensure(reply.keys() == batch.keys(), "批量核验结果不完整，请重新扫描")
+                results.update(reply)
+        except (ConnectionError, TimeoutError):
+            raise
+        except (ValueError, RuntimeError, OSError) as exc:
+            results.update(dict.fromkeys(batch, str(exc)[:180] or "会话核验失败"))
+    return results
+
+
+def _body_source(order, left_size, right_size):
+    return D if order > 0 or (not order and left_size > right_size) else L
+
+
+def _compare_logs(nodes, rows, keys, inv, older):
+    # Only request digests for supported pairs under the same current account.
+    pairs = []
+    for uid in keys & rows[D].keys() & rows[L].keys():
+        x, y = rows[D][uid], rows[L][uid]
+        if not valid_id(uid) or x["reason"] or y["reason"] or x["owner"] != y["owner"]:
+            continue
+        if not x["owner"] or all(inv[s]["owner"] == x["owner"] for s in OTHER):
+            pairs.append(uid)
+    full = {s: probe_many(nodes[s], {k: rows[s][k] for k in pairs}) for s in OTHER}
+    limits = {s: {} for s in OTHER}
+    for uid in pairs:
+        a, b = full[D][uid], full[L][uid]
+        if uid in older or isinstance(a, str) or isinstance(b, str):
+            continue
+        if a[1] == b[1] or a[2] == b[2]:
+            continue
+        order = update_order(rows[D][uid], rows[L][uid])
+        source = _body_source(order, a[0], b[0])
+        target = OTHER[source]
+        size, _, _, end = full[source][uid]
+        n = full[target][uid][0]
+        # Use uncompressed lengths. A settings-only tail may need a reverse prefix too.
+        if size > n:
+            limits[source][uid] = n
+        if end < min(size, n) and rows[source][uid]["count"] < rows[target][uid]["count"]:
+            limits[target][uid] = end
+    prefixes = {
+        s: probe_many(nodes[s], {k: rows[s][k] for k in limits[s]}, limits[s]) for s in OTHER
+    }
+    return full, prefixes
+
+
+def _verified(probes, side, uid):
+    value = probes[side][uid]
+    if isinstance(value, str):
+        raise ValueError(LABEL[side] + " · " + value)
+    return value
 
 
 def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
@@ -137,13 +207,14 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
         missing = (keys & ids[s]) - rows[s].keys() - mirrors
         if missing:
             rows[s].update(nodes[s].cx_counterparts(sorted(missing), now))
+    full, prefixes = _compare_logs(nodes, rows, keys - mirrors, inv, older)
     results = []
 
     def compare(side, uid):
         other = OTHER[side]
         x, y = rows[side][uid], rows[other].get(uid)
 
-        def line(status, job=None, tip="", *, options=None, names="", choose=False):
+        def line(status, job=None, tip="", *, options=None, names="", choose=False, reason=""):
             choices = options or {}
             if job and not options:
                 source = job["side"]
@@ -168,11 +239,22 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
                 )
             )
 
+            if reason:
+                results[-1]["name_reason"] = reason
+
         if not y and (uid in ids[other] or uid in older):
             # Archived, child and attached threads are never reintroduced.
             return
         if x["reason"] or (y and y["reason"]):
-            return line(x["reason"] or y["reason"])
+            problems = []
+            for device, info in ((side, x), (other, y)):
+                if info and info["reason"]:
+                    why = info["reason"]
+                    if "两分钟" in why:
+                        retry = time.strftime("%m-%d %H:%M:%S", time.localtime(info["date"] + 120))
+                        why = "静置两分钟\n" + retry + " 后重扫"
+                    problems.append(LABEL[device] + " · " + why)
+            return line("\n".join(problems))
         if x["owner"] and any(inv[s]["owner"] != x["owner"] for s in OTHER):
             return line("对话账号不匹配")
         if not y:
@@ -182,8 +264,8 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
             return line("对话账号不匹配")
 
         # Both devices have this ID. Resolve membership independently of content.
-        left = nodes[D].cx_probe(uid, x, uid, None, True)
-        right = nodes[L].cx_probe(uid, y, uid, None, True)
+        left = _verified(full, D, uid)
+        right = _verified(full, L, uid)
         n1, h1 = left[:2]
         n2, h2 = right[:2]
         digests = {D: h1, L: h2}
@@ -192,7 +274,7 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
             if x["project"].casefold() == y["project"].casefold() and x["name"] == y["name"]:
                 return
             pair = {D: x, L: y}
-            options, choose = older_choices(
+            options, choose, reason = older_choices(
                 uid, pair, inv, digests, prior.get(uid), prior_names.get(uid), now
             )
             if not options:
@@ -209,6 +291,7 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
                 options=options,
                 names=title,
                 choose=choose,
+                reason=reason,
             )
         order = update_order(x, y)
         moved = x["project"].casefold() != y["project"].casefold()
@@ -239,23 +322,22 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
                 )
         else:
             # Only continue a prefix if the longer log is not older.
-            sender = D if order > 0 or (not order and n1 > n2) else L
+            sender = _body_source(order, n1, n2)
             new, old, size, n, src_hash, dst_hash = (
                 (x, y, n1, n2, h1, h2) if sender == D else (y, x, n2, n1, h2, h1)
             )
             # Opening a thread can append settings and advance updated_at even when
             # the peer alone continued the conversation. Do not erase those turns.
-            _, _, body, end = left if sender == D else right
+            _, _, body, end = full[sender][uid]
             if (
-                end < size
-                and end < n
+                end < min(size, n)
                 and new["count"] < old["count"]
-                and nodes[OTHER[sender]].cx_probe(uid, old, uid, end)[1] == body
+                and _verified(prefixes, OTHER[sender], uid)[1] == body
             ):
                 return line(
                     "设置更新较晚，跳过", tip="另一端有新增轮次。请在手动同步中核对要保留的版本。"
                 )
-            if size > n and nodes[sender].cx_probe(uid, new, uid, n)[1] == dst_hash:
+            if size > n and _verified(prefixes, sender, uid)[1] == dst_hash:
                 job = chat_job(sender, uid, new, old, offset=n, prefix=dst_hash)
                 status = "续传"
             elif order:
@@ -287,7 +369,7 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
                 choice.update(rename_source=True, src_digest=digests[job["side"]])
             return choice
 
-        source = cx_names.direction(x, y, prior_names.get(uid))
+        source, reason = cx_names.decision(x, y, prior_names.get(uid))
         tips = []
         if job:
             tips.append(status + " · " + LABEL[job["side"]] + " → " + LABEL[OTHER[job["side"]]])
@@ -299,7 +381,7 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
                 text += (
                     datetime.fromisoformat(info["named_at"])
                     .astimezone()
-                    .strftime("  ·  命名于 %m-%d %H:%M")
+                    .strftime("  ·  命名于 %Y-%m-%d %H:%M:%S.%f")
                 )
             tips.append(text)
         prefix = status + " · " if status else ""
@@ -316,6 +398,7 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
                 "\n".join(tips),
                 options=options,
                 names=x["title"] + " / " + y["title"],
+                reason=reason,
             )
         before, after = rows[OTHER[source]][uid], rows[source][uid]
         status = prefix + ("用" + LABEL[source] + "名称" if job else "改名")
@@ -324,6 +407,7 @@ def chat_plan(nodes, inv, note, now=None, same_projects=None, same_names=None):
             with_name(source),
             "\n".join(tips),
             names=before["title"] + " → " + after["title"],
+            reason=reason,
         )
 
     def recent(uid):

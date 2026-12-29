@@ -332,6 +332,9 @@ class Store:
     def cx_probe(self, uid, expected, canonical, limit=None, compare=False):
         return ch.probe(self.home, uid, expected, canonical, limit, compare)
 
+    def cx_probe_batch(self, expected, limits=None):
+        return ch.probe_batch(self.home, expected, limits)
+
     def cx_busy(self):
         return ch.running()
 

@@ -122,8 +122,8 @@ def tone(i=0):
         ("007869", "e0f6ef"),
         ("2468c2", "e6f0ff"),
         ("7050c6", "efeaff"),
-        ("b95811", "fff0dc"),
-        ("5c7284", "eef3f8"),
+        ("98450c", "fff0dc"),
+        ("506879", "eef3f8"),
         ("bc323e", "ffedf0"),
     ][i]
 
@@ -330,6 +330,7 @@ def apply_theme(win, dark):
     QLabel#sub{{font-size:10pt}}
     QLabel#h{{font-weight:600;font-size:12pt}}
     QLabel#strong{{font-weight:600}}
+    QLabel#sensitive{{color:#{tone(3)[0]};font-weight:600}}
     QLabel#ok{{color:{accent};font-weight:600}}
     QLabel#pill{{background:{tag};color:{muted};padding:3px 8px;border-radius:6px;font:600 9pt 'Segoe UI'}}
     QPushButton,QComboBox,QLineEdit{{background:{paper};border:1px solid {line};border-radius:9px;min-height:20px;padding:6px 10px}}
@@ -337,14 +338,21 @@ def apply_theme(win, dark):
     QPushButton#plain,QPushButton#link{{background:transparent;border:1px solid transparent;padding:6px 10px}}
     QPushButton#plain:hover,QPushButton#link:hover{{background:{tag}}}
     QPushButton#link{{color:{accent};font-weight:600}}
-    QPushButton#primary{{background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #008977,stop:1 #006f68);color:#fff;border:1px solid #007f70;font-weight:600;padding:6px 16px}}
+    QPushButton#primary{{background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #00816f,stop:1 #006f68);color:#fff;border:1px solid #007f70;font-weight:600;padding:6px 16px}}
     QPushButton#plain:focus,QPushButton#link:focus,QPushButton:focus{{border:1px solid {accent}}}
     QPushButton#primary:focus{{border-color:#59dbc8}}
     QPushButton:pressed,QPushButton#link:pressed,QPushButton#plain:pressed{{background:{sel}}}
+    QPushButton#danger{{background:#b32535;color:white;border:1px solid #af2130;font-weight:600;padding:6px 14px}}
+    QPushButton#danger:hover{{background:#9e1c2a}}
+    QPushButton#danger:focus{{border-color:#ff9c99}}
+    QPushButton#danger:pressed{{background:#871723}}
+    QPushButton#risk{{color:#{tone(5)[0]};background:#{tone(5)[1]};font-weight:600;border:1px solid transparent}}
+    QPushButton#risk:hover,QPushButton#risk:focus{{border-color:#{tone(5)[0]}}}
+    QPushButton:checked{{background:{sel};color:{accent};border-color:{accent}}}
     QPushButton#primary:pressed{{background:#035e58}}
     QFrame#rule{{background:{line};border:none}}
     QPushButton#primary:hover{{background:#00786c}}
-    QPushButton:disabled,QPushButton#primary:disabled{{background:{tag};color:{weak};border:1px solid {tag}}}
+    QPushButton:disabled,QPushButton#primary:disabled,QPushButton#danger:disabled,QPushButton#risk:disabled{{background:{tag};color:{weak};border:1px solid {tag}}}
     QComboBox{{padding-right:26px}}
     QComboBox::down-arrow{{image:none;width:0;height:0}}
     QComboBox QAbstractItemView{{border:1px solid {line};padding:4px}}
@@ -395,7 +403,7 @@ def paint_button(b):
     if name := b.property("symbol"):
         color = (
             "#ffffff"
-            if b.objectName() == "primary"
+            if b.objectName() in ("primary", "danger")
             else "#" + tone(0 if b.objectName() == "link" else 4)[0]
         )
         b.setIcon(icon(name, color, 18))

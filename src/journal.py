@@ -195,18 +195,35 @@ def _read(query, params):
 _match = "INSTR(LOWER(kind || ' ' || name),LOWER(?))"
 
 
-def runs(search=""):
-    query = "SELECT *, EXISTS(SELECT 1 FROM items WHERE run=runs.id) AS expandable FROM runs"
+def _filters(search, status):
+    clauses, params = [], []
     if search:
-        query += " WHERE id IN (SELECT run FROM items WHERE " + _match + ")"
-    return _read(query + " ORDER BY id DESC", (search,) if search else ())
+        clauses.append(_match)
+        params.append(search)
+    if status == "失败或跳过":
+        clauses.append("status IN ('失败','跳过')")
+    elif status:
+        clauses.append("status=?")
+        params.append(status)
+    return "".join(" AND " + clause for clause in clauses), params
 
 
-def details(rid, offset=0, limit=500, search=""):
-    query = "SELECT * FROM items WHERE run=?"
-    if search:
-        query += " AND " + _match
+def runs(search="", status=""):
+    filters, params = _filters(search, status)
+    query = (
+        f"SELECT *, EXISTS(SELECT 1 FROM items WHERE run=runs.id{filters}) AS expandable FROM runs"
+    )
+    if filters:
+        query = "SELECT * FROM (" + query + ") WHERE expandable"
+        # A failed preflight or interruption may have no failed detail row.
+        if not search and status in ("失败", "失败或跳过"):
+            query += " OR status IN ('失败','部分完成')"
+    return _read(query + " ORDER BY id DESC", params)
+
+
+def details(rid, offset=0, limit=500, search="", status=""):
+    filters, params = _filters(search, status)
     return _read(
-        query + " ORDER BY rowid LIMIT ? OFFSET ?",
-        (rid, search, limit, offset) if search else (rid, limit, offset),
+        "SELECT * FROM items WHERE run=?" + filters + " ORDER BY rowid LIMIT ? OFFSET ?",
+        (rid, *params, limit, offset),
     )

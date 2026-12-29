@@ -222,13 +222,24 @@ class Bridge(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.online = None
         self.busy = False
+        self.verified = False
         self.clock = tween(self, self.advance, 2100, repeat=True)
 
     def advance(self, _):
         self.update()
 
+    def set_verified(self, value):
+        self.verified = bool(value)
+        self.state(self.online, self.busy)
+
     def state(self, online, busy=False):
         self.online, self.busy = online, busy
+        if online is not True or busy:
+            self.verified = False
+        self.setAccessibleName(
+            "正在核对" if busy else "正在连接" if online is None else "另一台设备离线"
+            if not online else "所选范围已对齐" if self.verified else "两台设备在线"
+        )
         if self.isVisible() and enabled() and (busy or online is None):
             self.clock.start()
         else:
@@ -318,6 +329,9 @@ class Bridge(QWidget):
             p.drawLine(-6, 6, 6, -6)
         elif self.busy or self.online is None:
             droplets(p, QPointF(), 4.3 * (1 - cos(2 * pi * t)), 4.6, QColor("#0cbeaa"))
+        elif not self.verified:
+            p.setBrush(QColor("#0fa68e"))
+            p.drawEllipse(QPointF(), 5, 5)
         else:
             p.setPen(QPen(QColor("#13b092"), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             p.drawLine(-7, 0, -2, 5)
